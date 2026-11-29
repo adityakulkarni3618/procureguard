@@ -1,0 +1,18 @@
+# Agentware 2026 Hackathon Metadata
+track = "Browser Agent"
+name = "ProcureGuard"
+pitch = "Scheduled browser automation agent that finds the best supplier deal, fills the cart, and halts at checkout for single-use human sign-off."
+repository = "https://github.com/adityakulkarni3618/procureGuard"
+license = "MIT"
+
+[bonuses]
+guardrails = true
+live_monitoring = true
+kill_switch = true
+audit_trail = true
+
+[runtime]
+python = ">=3.11"
+primary_browser = "playwright"
+unattended_trigger = "scheduled_or_cli"
+database = "sqlite_and_jsonl"
