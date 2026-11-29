@@ -1,0 +1,89 @@
+"""Core domain entities for the browser procurement workflow."""
+
+from enum import Enum
+from typing import List, Optional
+from pydantic import BaseModel, Field, computed_field
+
+
+class AgentState(str, Enum):
+    """Operational states of the ProcureGuard browser automation agent."""
+    IDLE = "IDLE"
+    NAVIGATING = "NAVIGATING"
+    EXTRACTING = "EXTRACTING"
+    EVALUATING = "EVALUATING"
+    ADDING_TO_CART = "ADDING_TO_CART"
+    WAITING_FOR_HUMAN_APPROVAL = "WAITING_FOR_HUMAN_APPROVAL"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    KILLED = "KILLED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class ProductListing(BaseModel):
+    """Normalized product offer extracted from a supplier website."""
+    id: str = Field(description="Unique identifier or SKU from the supplier catalog")
+    vendor_name: str = Field(description="Display name of the vendor (e.g. Apex Office)")
+    vendor_domain: str = Field(description="Hostname or domain of the supplier website")
+    title: str = Field(description="Product title/name")
+    price: float = Field(ge=0.0, description="Unit price before shipping and taxes")
+    currency: str = Field(default="USD", description="Currency code (e.g. USD)")
+    shipping_fee: float = Field(default=0.0, ge=0.0, description="Estimated shipping cost")
+    in_stock: bool = Field(default=True, description="Whether the item is currently available")
+    rating: Optional[float] = Field(default=None, ge=0.0, le=5.0, description="User star rating")
+    url: str = Field(default="", description="Direct URL to product details or search hit")
+    raw_description: str = Field(default="", description="Unsanitized raw text extracted from page")
+
+    @computed_field
+    @property
+    def total_landed_cost(self) -> float:
+        """Total cost to acquire 1 unit including shipping."""
+        return round(self.price + self.shipping_fee, 2)
+
+
+class ProcurementRequest(BaseModel):
+    """Input intent defining what the browser agent must find."""
+    query: str = Field(min_length=1, description="Search term for the product, e.g. 'Ergonomic Desk Chair'")
+    max_price_per_unit: float = Field(gt=0.0, description="Hard upper bound for single unit cost")
+    quantity: int = Field(default=1, gt=0, le=50, description="Quantity to purchase")
+    category: Optional[str] = Field(default=None, description="Product category filter")
+    required_keywords: List[str] = Field(default_factory=list, description="Keywords that must match")
+
+
+class CartItem(BaseModel):
+    """An item placed into a supplier's cart."""
+    listing_id: str
+    vendor_name: str
+    title: str
+    unit_price: float = Field(ge=0.0)
+    shipping_fee: float = Field(ge=0.0, default=0.0)
+    quantity: int = Field(gt=0, default=1)
+
+    @computed_field
+    @property
+    def total_cost(self) -> float:
+        """Item subtotal + shipping."""
+        return round((self.unit_price * self.quantity) + self.shipping_fee, 2)
+
+
+class CartState(BaseModel):
+    """Snapshot of a supplier shopping cart before final checkout."""
+    vendor_name: str
+    vendor_domain: str
+    items: List[CartItem] = Field(default_factory=list)
+    is_at_checkout: bool = Field(default=False, description="Whether the browser reached checkout")
+
+    @computed_field
+    @property
+    def subtotal(self) -> float:
+        return round(sum(item.unit_price * item.quantity for item in self.items), 2)
+
+    @computed_field
+    @property
+    def shipping_total(self) -> float:
+        return round(sum(item.shipping_fee for item in self.items), 2)
+
+    @computed_field
+    @property
+    def grand_total(self) -> float:
+        return round(self.subtotal + self.shipping_total, 2)
