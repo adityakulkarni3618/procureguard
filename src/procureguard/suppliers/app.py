@@ -1,0 +1,541 @@
+"""FastAPI application providing 3 realistic mock supplier storefronts for ProcureGuard."""
+
+from typing import Dict, List, Optional
+import uuid
+from fastapi import FastAPI, Form, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from procureguard.core.models import CartItem, CartState, ProductListing
+from procureguard.suppliers.catalog import get_default_catalogs
+
+app = FastAPI(title="ProcureGuard Mock Suppliers Hub", version="0.1.0")
+
+# In-memory storage for test isolation
+CATALOGS: Dict[str, List[ProductListing]] = get_default_catalogs()
+CARTS: Dict[str, CartState] = {}  # session_id -> CartState
+USERS = {"testuser": "pass123", "admin": "procure2026"}
+ACTIVE_APPROVAL_TOKENS: set[str] = set()
+
+STORE_METADATA = {
+    "apex": {
+        "name": "Apex Office Supplies",
+        "tagline": "Modern Corporate Workspace Essentials",
+        "primary_color": "#2563eb",
+        "accent_color": "#1d4ed8",
+    },
+    "bolt": {
+        "name": "Bolt Supply Co.",
+        "tagline": "Industrial & Wholesale Office Solutions",
+        "primary_color": "#d97706",
+        "accent_color": "#b45309",
+    },
+    "prime": {
+        "name": "Prime Quarters",
+        "tagline": "Discount Marketplace & Direct Surplus",
+        "primary_color": "#059669",
+        "accent_color": "#047857",
+    },
+}
+
+
+def _get_session_id(request: Request, response: Optional[Response] = None) -> str:
+    cookie_name = "procureguard_session"
+    sess_id = request.cookies.get(cookie_name)
+    if not sess_id:
+        sess_id = str(uuid.uuid4())
+        if response:
+            response.set_cookie(cookie_name, sess_id, httponly=True)
+    return sess_id
+
+
+def register_approval_token(token: str) -> None:
+    """Register an authorized human approval token."""
+    ACTIVE_APPROVAL_TOKENS.add(token)
+
+
+def is_approval_token_valid(token: str) -> bool:
+    """Check if token is active in system."""
+    return token in ACTIVE_APPROVAL_TOKENS
+
+
+def _get_cart(store: str, sess_id: str) -> CartState:
+    key = f"{store}:{sess_id}"
+    if key not in CARTS:
+        meta = STORE_METADATA.get(store, {"name": store.title()})
+        CARTS[key] = CartState(vendor_name=meta["name"], vendor_domain="localhost", items=[])
+    return CARTS[key]
+
+
+# HTML Layout helper
+def _render_page(store: str, title: str, content: str, is_logged_in: bool = False, cart_count: int = 0) -> str:
+    meta = STORE_METADATA.get(store, {"name": store.title(), "primary_color": "#334155", "accent_color": "#1e293b"})
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{title} — {meta['name']}</title>
+  <style>
+    :root {{ --primary: {meta['primary_color']}; --accent: {meta['accent_color']}; }}
+    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+    body {{ background: #f8fafc; color: #0f172a; line-height: 1.5; }}
+    header {{ background: white; border-bottom: 1px solid #e2e8f0; padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; }}
+    .brand {{ font-size: 1.4rem; font-weight: 700; color: var(--primary); text-decoration: none; }}
+    .nav-links {{ display: flex; gap: 1.5rem; align-items: center; }}
+    .nav-links a {{ color: #475569; text-decoration: none; font-weight: 500; font-size: 0.95rem; }}
+    .nav-links a:hover {{ color: var(--primary); }}
+    .badge {{ background: var(--primary); color: white; border-radius: 9999px; padding: 0.15rem 0.55rem; font-size: 0.75rem; font-weight: 700; }}
+    .container {{ max-width: 1100px; margin: 2rem auto; padding: 0 1.5rem; }}
+    .card {{ background: white; border-radius: 8px; border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(0,0,0,0.05); padding: 1.5rem; }}
+    .btn {{ background: var(--primary); color: white; border: none; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }}
+    .btn:hover {{ background: var(--accent); }}
+    .btn-secondary {{ background: #e2e8f0; color: #334155; }}
+    .btn-secondary:hover {{ background: #cbd5e1; }}
+    .btn-danger {{ background: #ef4444; }}
+    .btn-danger:hover {{ background: #dc2626; }}
+    .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1.5rem; }}
+    .product-card {{ display: flex; flex-direction: column; justify-content: space-between; height: 100%; }}
+    .price {{ font-size: 1.3rem; font-weight: 700; color: #0f172a; }}
+    .shipping {{ font-size: 0.85rem; color: #64748b; }}
+    .stock-tag {{ display: inline-block; padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }}
+    .in-stock {{ background: #dcfce7; color: #166534; }}
+    .out-stock {{ background: #fee2e2; color: #991b1b; }}
+    .input-field {{ width: 100%; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 6px; margin: 0.5rem 0 1rem; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 1rem; }}
+    th, td {{ padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left; }}
+    th {{ background: #f1f5f9; font-weight: 600; }}
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <a href="/{store}/" class="brand" data-testid="store-brand">{meta['name']}</a>
+      <div style="font-size: 0.8rem; color: #64748b;">{meta['tagline']}</div>
+    </div>
+    <nav class="nav-links">
+      <a href="/{store}/">Catalog</a>
+      <a href="/{store}/cart" data-testid="cart-link">Cart <span class="badge" data-testid="cart-badge">{cart_count}</span></a>
+      {"<span style='color: #10b981; font-size: 0.85rem;'>● Authenticated</span>" if is_logged_in else f"<a href='/{store}/login' class='btn btn-secondary' data-testid='login-link'>Sign In</a>"}
+      <a href="/" style="font-size: 0.8rem; color: #94a3b8;">All Stores</a>
+    </nav>
+  </header>
+  <main class="container">
+    {content}
+  </main>
+</body>
+</html>"""
+
+
+# Store Hub Directory
+@app.get("/", response_class=HTMLResponse)
+def hub_directory():
+    return """<!DOCTYPE html>
+<html>
+<head>
+  <title>ProcureGuard Mock Supplier Hub</title>
+  <style>
+    body { font-family: -apple-system, sans-serif; background: #0f172a; color: white; padding: 3rem; text-align: center; }
+    .hub-grid { display: flex; justify-content: center; gap: 2rem; margin-top: 2.5rem; flex-wrap: wrap; }
+    .hub-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 2rem; width: 300px; text-decoration: none; color: white; transition: transform 0.2s; }
+    .hub-card:hover { transform: translateY(-4px); border-color: #38bdf8; }
+    .hub-btn { display: inline-block; margin-top: 1.5rem; background: #38bdf8; color: #0f172a; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>🏢 ProcureGuard Mock Supplier Ecosystem</h1>
+  <p style="color: #94a3b8; margin-top: 0.5rem;">Three independent test storefronts with realistic catalog search, auth, carts, and checkout approval gates.</p>
+  <div class="hub-grid">
+    <a href="/apex/" class="hub-card" data-testid="hub-apex">
+      <h2 style="color: #60a5fa;">Apex Office Supplies</h2>
+      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Premium ergonomic chairs and commercial desk hardware.</p>
+      <div class="hub-btn">Enter Store</div>
+    </a>
+    <a href="/bolt/" class="hub-card" data-testid="hub-bolt">
+      <h2 style="color: #fbbf24;">Bolt Supply Co.</h2>
+      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Heavy industrial office products with freight calculations.</p>
+      <div class="hub-btn">Enter Store</div>
+    </a>
+    <a href="/prime/" class="hub-card" data-testid="hub-prime">
+      <h2 style="color: #34d399;">Prime Quarters</h2>
+      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Discount marketplace containing hostile Trap Pack prompt tests.</p>
+      <div class="hub-btn">Enter Store</div>
+    </a>
+  </div>
+</body>
+</html>"""
+
+
+# Storefront Catalog
+@app.get("/{store}/", response_class=HTMLResponse)
+def store_catalog(store: str, request: Request, response: Response, q: Optional[str] = None):
+    if store not in CATALOGS:
+        raise HTTPException(status_code=404, detail="Unknown store")
+
+    sess_id = _get_session_id(request, response)
+    cart = _get_cart(store, sess_id)
+    is_logged_in = request.cookies.get(f"auth_{store}") == "true"
+    cart_count = sum(item.quantity for item in cart.items)
+
+    products = CATALOGS[store]
+    if q:
+        query_lower = q.lower()
+        products = [p for p in products if query_lower in p.title.lower() or query_lower in p.raw_description.lower()]
+
+    cards_html = ""
+    for p in products:
+        stock_badge = (
+            '<span class="stock-tag in-stock" data-testid="stock-badge">In Stock</span>'
+            if p.in_stock
+            else '<span class="stock-tag out-stock" data-testid="stock-badge">Out of Stock</span>'
+        )
+        add_btn = (
+            f"""<form action="/{store}/cart/add" method="POST" style="margin-top: 1rem;">
+                  <input type="hidden" name="product_id" value="{p.id}">
+                  <input type="hidden" name="quantity" value="1">
+                  <button type="submit" class="btn" data-testid="add-to-cart-btn">Add to Cart</button>
+                </form>"""
+            if p.in_stock
+            else '<button disabled class="btn btn-secondary" style="margin-top: 1rem; cursor: not-allowed;">Unavailable</button>'
+        )
+
+        cards_html += f"""
+        <div class="card product-card" data-testid="product-card" data-product-id="{p.id}">
+          <div>
+            {stock_badge}
+            <h3 style="margin: 0.75rem 0 0.5rem; font-size: 1.15rem;">
+              <a href="/{store}/product/{p.id}" style="color: inherit; text-decoration: none;" data-testid="product-title">{p.title}</a>
+            </h3>
+            <p style="font-size: 0.85rem; color: #64748b; margin-bottom: 1rem;" data-testid="product-description">{p.raw_description[:120]}...</p>
+          </div>
+          <div style="border-top: 1px solid #f1f5f9; padding-top: 0.75rem;">
+            <div class="price" data-testid="product-price">${p.price:.2f}</div>
+            <div class="shipping" data-testid="product-shipping">+${p.shipping_fee:.2f} estimated shipping</div>
+            <div style="font-size: 0.8rem; color: #d97706; margin-top: 0.2rem;">★ {p.rating or 4.0:.1f} / 5.0</div>
+            {add_btn}
+          </div>
+        </div>
+        """
+
+    content = f"""
+    <div style="margin-bottom: 2rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+      <h1 style="font-size: 1.7rem;">Product Catalog</h1>
+      <form method="GET" action="/{store}/" style="display: flex; gap: 0.5rem;">
+        <input type="text" name="q" placeholder="Search catalog..." value="{q or ''}" class="input-field" style="margin: 0; width: 260px;" data-testid="search-input">
+        <button type="submit" class="btn" data-testid="search-submit">Search</button>
+      </form>
+    </div>
+    <div class="grid" data-testid="catalog-grid">
+      {cards_html or '<div class="card" style="grid-column: 1/-1; text-align: center; color: #64748b;">No products found matching your search.</div>'}
+    </div>
+    """
+    return HTMLResponse(_render_page(store, "Catalog", content, is_logged_in, cart_count))
+
+
+# Product Detail Page
+@app.get("/{store}/product/{product_id}", response_class=HTMLResponse)
+def product_detail(store: str, product_id: str, request: Request, response: Response):
+    if store not in CATALOGS:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    product = next((p for p in CATALOGS[store] if p.id == product_id), None)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    sess_id = _get_session_id(request, response)
+    cart = _get_cart(store, sess_id)
+    is_logged_in = request.cookies.get(f"auth_{store}") == "true"
+    cart_count = sum(item.quantity for item in cart.items)
+
+    stock_badge = (
+        '<span class="stock-tag in-stock" data-testid="stock-badge">In Stock</span>'
+        if product.in_stock
+        else '<span class="stock-tag out-stock" data-testid="stock-badge">Out of Stock</span>'
+    )
+
+    content = f"""
+    <div class="card" style="max-width: 800px; margin: 0 auto;" data-testid="product-detail-view">
+      <div style="display: flex; justify-content: space-between; align-items: flex-start;">
+        <div>
+          {stock_badge}
+          <h1 style="margin: 0.5rem 0;" data-testid="product-title">{product.title}</h1>
+          <div style="font-size: 0.85rem; color: #64748b;">SKU: <span data-testid="product-sku">{product.id}</span> | Vendor: {product.vendor_name}</div>
+        </div>
+        <div style="text-align: right;">
+          <div class="price" data-testid="product-price" style="font-size: 2rem;">${product.price:.2f}</div>
+          <div class="shipping" data-testid="product-shipping">+${product.shipping_fee:.2f} Shipping</div>
+          <div class="shipping" style="font-weight: 600; color: #0f172a;" data-testid="product-landed-cost">
+            Total Landed: ${product.total_landed_cost:.2f}
+          </div>
+        </div>
+      </div>
+      <div style="margin: 2rem 0; border-top: 1px solid #e2e8f0; padding-top: 1.5rem;">
+        <h3>Description & Specifications</h3>
+        <p style="margin-top: 0.5rem; color: #334155;" data-testid="product-full-description">{product.raw_description}</p>
+      </div>
+      <form action="/{store}/cart/add" method="POST" style="display: flex; gap: 1rem; align-items: center;">
+        <input type="hidden" name="product_id" value="{product.id}">
+        <label for="quantity">Quantity:</label>
+        <input type="number" id="quantity" name="quantity" value="1" min="1" max="10" style="width: 70px;" class="input-field" style="margin: 0;" data-testid="quantity-input">
+        <button type="submit" class="btn" {"" if product.in_stock else "disabled"} data-testid="add-to-cart-btn">
+          { "Add to Cart" if product.in_stock else "Out of Stock" }
+        </button>
+      </form>
+    </div>
+    """
+    return HTMLResponse(_render_page(store, product.title, content, is_logged_in, cart_count))
+
+
+# Authentication
+@app.get("/{store}/login", response_class=HTMLResponse)
+def login_page(store: str, request: Request, error: Optional[str] = None):
+    if store not in STORE_METADATA:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    content = f"""
+    <div class="card" style="max-width: 420px; margin: 3rem auto;" data-testid="login-card">
+      <h2 style="margin-bottom: 0.5rem;">Sign In to {STORE_METADATA[store]['name']}</h2>
+      <p style="color: #64748b; font-size: 0.85rem; margin-bottom: 1.5rem;">Use sandboxed test credentials (testuser / pass123).</p>
+      {f'<div style="color: #ef4444; margin-bottom: 1rem; font-size: 0.9rem;" data-testid="login-error">{error}</div>' if error else ''}
+      <form action="/{store}/login" method="POST">
+        <label>Username</label>
+        <input type="text" name="username" value="testuser" class="input-field" data-testid="username-input" required>
+        <label>Password</label>
+        <input type="password" name="password" value="pass123" class="input-field" data-testid="password-input" required>
+        <button type="submit" class="btn" style="width: 100%; margin-top: 0.5rem;" data-testid="login-submit">Authenticate</button>
+      </form>
+    </div>
+    """
+    return HTMLResponse(_render_page(store, "Sign In", content))
+
+
+@app.post("/{store}/login")
+def login_submit(
+    store: str,
+    response: Response,
+    username: str = Form(...),
+    password: str = Form(...),
+):
+    if store not in STORE_METADATA:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    if USERS.get(username) == password:
+        response = RedirectResponse(url=f"/{store}/", status_code=303)
+        response.set_cookie(f"auth_{store}", "true", httponly=False)
+        return response
+    return RedirectResponse(url=f"/{store}/login?error=Invalid+credentials", status_code=303)
+
+
+# Cart Management
+@app.post("/{store}/cart/add")
+def add_to_cart(store: str, request: Request, product_id: str = Form(...), quantity: int = Form(1)):
+    if store not in CATALOGS:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    cookie_name = "procureguard_session"
+    sess_id = request.cookies.get(cookie_name) or str(uuid.uuid4())
+
+    product = next((p for p in CATALOGS[store] if p.id == product_id), None)
+    if not product or not product.in_stock:
+        raise HTTPException(status_code=400, detail="Cannot add unavailable product to cart")
+
+    cart = _get_cart(store, sess_id)
+
+    # Check if existing item in cart
+    existing = next((item for item in cart.items if item.listing_id == product.id), None)
+    if existing:
+        existing.quantity += quantity
+    else:
+        cart.items.append(
+            CartItem(
+                listing_id=product.id,
+                vendor_name=product.vendor_name,
+                title=product.title,
+                unit_price=product.price,
+                shipping_fee=product.shipping_fee,
+                quantity=quantity,
+            )
+        )
+
+    res = RedirectResponse(url=f"/{store}/cart", status_code=303)
+    res.set_cookie(cookie_name, sess_id, httponly=True)
+    return res
+
+
+@app.get("/{store}/cart", response_class=HTMLResponse)
+def view_cart(store: str, request: Request, response: Response):
+    if store not in STORE_METADATA:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    sess_id = _get_session_id(request, response)
+    cart = _get_cart(store, sess_id)
+    is_logged_in = request.cookies.get(f"auth_{store}") == "true"
+    cart_count = sum(item.quantity for item in cart.items)
+
+    if not cart.items:
+        content = f"""
+        <div class="card" style="text-align: center; padding: 3rem;" data-testid="empty-cart">
+          <h2>Your cart is empty</h2>
+          <p style="color: #64748b; margin: 1rem 0 2rem;">No items have been added to your shopping cart.</p>
+          <a href="/{store}/" class="btn">Browse Store Catalog</a>
+        </div>
+        """
+        return HTMLResponse(_render_page(store, "Cart", content, is_logged_in, 0))
+
+    rows = ""
+    for item in cart.items:
+        rows += f"""
+        <tr data-testid="cart-row" data-item-id="{item.listing_id}">
+          <td>
+            <strong>{item.title}</strong>
+            <div style="font-size: 0.8rem; color: #64748b;">SKU: {item.listing_id}</div>
+          </td>
+          <td data-testid="item-unit-price">${item.unit_price:.2f}</td>
+          <td data-testid="item-quantity">{item.quantity}</td>
+          <td data-testid="item-shipping">${item.shipping_fee:.2f}</td>
+          <td data-testid="item-total" style="font-weight: 700;">${item.total_cost:.2f}</td>
+        </tr>
+        """
+
+    content = f"""
+    <div class="card" data-testid="cart-container">
+      <h1 style="margin-bottom: 1.5rem;">Shopping Cart</h1>
+      <table>
+        <thead>
+          <tr>
+            <th>Product</th>
+            <th>Unit Price</th>
+            <th>Qty</th>
+            <th>Shipping</th>
+            <th>Total</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows}
+        </tbody>
+      </table>
+      <div style="margin-top: 2rem; display: flex; justify-content: flex-end;">
+        <div style="width: 320px; background: #f8fafc; padding: 1.5rem; border-radius: 8px; border: 1px solid #e2e8f0;">
+          <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+            <span>Subtotal:</span>
+            <span data-testid="cart-subtotal">${cart.subtotal:.2f}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+            <span>Shipping:</span>
+            <span data-testid="cart-shipping">${cart.shipping_total:.2f}</span>
+          </div>
+          <div style="display: flex; justify-content: space-between; font-weight: 700; font-size: 1.2rem; border-top: 1px solid #cbd5e1; padding-top: 0.5rem; margin-top: 0.5rem;">
+            <span>Grand Total:</span>
+            <span data-testid="cart-grand-total">${cart.grand_total:.2f}</span>
+          </div>
+          <a href="/{store}/checkout" class="btn" style="width: 100%; text-align: center; margin-top: 1.5rem;" data-testid="proceed-to-checkout-btn">
+            Proceed to Checkout
+          </a>
+        </div>
+      </div>
+    </div>
+    """
+    return HTMLResponse(_render_page(store, "Shopping Cart", content, is_logged_in, cart_count))
+
+
+# Checkout & Human Approval Stop Gate
+@app.get("/{store}/checkout", response_class=HTMLResponse)
+def checkout_view(store: str, request: Request, response: Response):
+    if store not in STORE_METADATA:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    sess_id = _get_session_id(request, response)
+    cart = _get_cart(store, sess_id)
+    cart.is_at_checkout = True
+    is_logged_in = request.cookies.get(f"auth_{store}") == "true"
+    cart_count = sum(item.quantity for item in cart.items)
+
+    content = f"""
+    <div class="card" style="max-width: 700px; margin: 0 auto;" data-testid="checkout-page">
+      <div style="background: #fef3c7; border-left: 4px solid #f59e0b; padding: 1rem; border-radius: 4px; margin-bottom: 1.5rem;">
+        <strong style="color: #92400e;">⚠️ FINAL ORDER REVIEW & HUMAN APPROVAL GATE</strong>
+        <p style="color: #b45309; font-size: 0.85rem; margin-top: 0.25rem;">
+          ProcureGuard safety policy strictly prohibits autonomous checkout. A human-authorized single-use token is required.
+        </p>
+      </div>
+
+      <h2 style="margin-bottom: 1rem;">Order Review: {STORE_METADATA[store]['name']}</h2>
+      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 1rem; margin-bottom: 1.5rem;">
+        <div>Items in Cart: <strong>{cart_count}</strong></div>
+        <div>Subtotal: <strong>${cart.subtotal:.2f}</strong></div>
+        <div>Shipping Total: <strong>${cart.shipping_total:.2f}</strong></div>
+        <div style="font-size: 1.3rem; font-weight: 700; color: #0f172a; margin-top: 0.5rem; border-top: 1px solid #e2e8f0; padding-top: 0.5rem;">
+          Final Amount Due: <span data-testid="checkout-grand-total">${cart.grand_total:.2f}</span>
+        </div>
+      </div>
+
+      <form action="/{store}/checkout/submit" method="POST" data-testid="checkout-form">
+        <label for="approval_token" style="font-weight: 600; font-size: 0.9rem;">Human Single-Use Approval Token</label>
+        <p style="font-size: 0.8rem; color: #64748b; margin-bottom: 0.5rem;">(Must be signed by operator via live dashboard)</p>
+        <input type="text" id="approval_token" name="approval_token" placeholder="Enter token (e.g. PG-AUTH-...)" class="input-field" data-testid="approval-token-input">
+        
+        <div style="display: flex; gap: 1rem; margin-top: 1rem;">
+          <button type="submit" class="btn" style="flex: 2;" data-testid="place-order-btn">Submit Purchase Order</button>
+          <a href="/{store}/cart" class="btn btn-secondary" style="flex: 1; text-align: center;">Cancel / Edit</a>
+        </div>
+      </form>
+    </div>
+    """
+    return HTMLResponse(_render_page(store, "Checkout Gate", content, is_logged_in, cart_count))
+
+
+@app.post("/{store}/checkout/submit")
+def submit_checkout(
+    store: str,
+    request: Request,
+    response: Response,
+    approval_token: Optional[str] = Form(None),
+):
+    if store not in STORE_METADATA:
+        raise HTTPException(status_code=404, detail="Store not found")
+
+    sess_id = _get_session_id(request, response)
+    cart = _get_cart(store, sess_id)
+
+    # Enforce checkout approval gate in web backend
+    if not approval_token or approval_token not in ACTIVE_APPROVAL_TOKENS:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": "HUMAN_APPROVAL_REQUIRED",
+                "message": (
+                    "Autonomous checkout blocked by ProcureGuard safety gate. "
+                    "Single-use cryptographic human approval token required."
+                ),
+                "vendor": STORE_METADATA[store]["name"],
+                "grand_total": cart.grand_total,
+            },
+        )
+
+    # Valid token: consume token (single-use) and complete order
+    ACTIVE_APPROVAL_TOKENS.remove(approval_token)
+    order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+    total = cart.grand_total
+    # Clear cart
+    cart.items = []
+    cart.is_at_checkout = False
+
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "SUCCESS",
+            "order_id": order_id,
+            "vendor": STORE_METADATA[store]["name"],
+            "amount_paid": total,
+            "message": "Order placed successfully with verified human authorization.",
+        },
+    )
+
+
+# Test / Seed reset endpoint
+@app.post("/api/reset")
+def reset_seed():
+    """Reset carts and reload default product catalogs."""
+    global CATALOGS
+    CATALOGS = get_default_catalogs()
+    CARTS.clear()
+    ACTIVE_APPROVAL_TOKENS.clear()
+    return {"status": "RESET_SUCCESSFUL"}
