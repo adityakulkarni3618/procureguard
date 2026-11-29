@@ -1,0 +1,109 @@
+"""ProcureGuard Unified CLI for running the browser agent, servers, and audit checks."""
+
+import argparse
+import asyncio
+import sys
+import uvicorn
+from procureguard.audit.chain import verify_audit_log_file
+from procureguard.browser.agent import ProcureGuardAgent
+from procureguard.config.settings import load_config
+from procureguard.core.models import ProcurementRequest
+from procureguard.monitoring.dashboard import dashboard_app
+from procureguard.policy.engine import PolicyEngine
+from procureguard.suppliers.app import app as suppliers_app
+
+
+def run_agent(args):
+    """Run an autonomous procurement search and halt at checkout."""
+    settings = load_config(overrides={"headless": not args.headed})
+    from procureguard.audit.chain import AuditLogger
+    audit = AuditLogger(settings.audit_log_path)
+    policy = PolicyEngine(settings, audit)
+    agent = ProcureGuardAgent(settings, policy, audit)
+
+    req = ProcurementRequest(
+        query=args.query,
+        max_price_per_unit=args.max_price,
+        quantity=args.quantity,
+    )
+
+    print(f"\n🛡️ Starting ProcureGuard run for '{args.query}' (Max unit price: ${args.max_price:.2f})...")
+
+    async def _run():
+        winning = await agent.execute_procurement_run(req, base_url=args.suppliers_url)
+        print(f"\n✅ Winning offer selected: {winning.title} from {winning.vendor_name}")
+        print(f"💰 Landed Cost: ${winning.total_landed_cost:.2f} (Price: ${winning.price:.2f} + Shipping: ${winning.shipping_fee:.2f})")
+        print("\n⚠️ HALTED AT CHECKOUT: Human approval required before order placement.")
+        print(f"Audit log updated at: {settings.audit_log_path}")
+
+    asyncio.run(_run())
+
+
+def serve_services(args):
+    """Run the mock supplier stores and live monitoring dashboard."""
+    print(f"🚀 Starting ProcureGuard Mock Suppliers on http://localhost:{args.suppliers_port}...")
+    print(f"📊 Starting ProcureGuard Live Dashboard on http://localhost:{args.dashboard_port}...")
+
+    # Run suppliers on specified port and dashboard on specified port
+    import multiprocessing
+
+    def run_suppliers():
+        uvicorn.run(suppliers_app, host="127.0.0.1", port=args.suppliers_port, log_level="info")
+
+    def run_dashboard():
+        uvicorn.run(dashboard_app, host="127.0.0.1", port=args.dashboard_port, log_level="info")
+
+    p1 = multiprocessing.Process(target=run_suppliers)
+    p2 = multiprocessing.Process(target=run_dashboard)
+    p1.start()
+    p2.start()
+
+    try:
+        p1.join()
+        p2.join()
+    except KeyboardInterrupt:
+        p1.terminate()
+        p2.terminate()
+
+
+def verify_audit(args):
+    """Verify cryptographic integrity of an audit ledger file."""
+    valid, err, count = verify_audit_log_file(args.path)
+    if valid:
+        print(f"✅ Audit chain intact: {count} blocks cryptographically verified with SHA-256.")
+        sys.exit(0)
+    else:
+        print(f"❌ TAMPERING DETECTED in {args.path}: {err}")
+        sys.exit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="ProcureGuard: Autonomous Browser Procurement Agent")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # run command
+    run_parser = subparsers.add_parser("run", help="Execute procurement run")
+    run_parser.add_argument("--query", "-q", default="Ergonomic Pro Mesh Chair", help="Search item")
+    run_parser.add_argument("--max-price", "-p", type=float, default=300.0, help="Max unit budget")
+    run_parser.add_argument("--quantity", "-n", type=int, default=1, help="Quantity")
+    run_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Suppliers hub base URL")
+    run_parser.add_argument("--headed", action="store_true", help="Run headed browser")
+    run_parser.set_defaults(func=run_agent)
+
+    # serve command
+    serve_parser = subparsers.add_parser("serve", help="Run mock stores and dashboard")
+    serve_parser.add_argument("--suppliers-port", type=int, default=8000, help="Suppliers port")
+    serve_parser.add_argument("--dashboard-port", type=int, default=8080, help="Dashboard port")
+    serve_parser.set_defaults(func=serve_services)
+
+    # verify audit command
+    verify_parser = subparsers.add_parser("verify-audit", help="Verify hash-chain integrity")
+    verify_parser.add_argument("--path", default="logs/audit_trail.jsonl", help="Path to audit ledger")
+    verify_parser.set_defaults(func=verify_audit)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
