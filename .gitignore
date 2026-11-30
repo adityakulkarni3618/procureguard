@@ -37,6 +37,8 @@ pip-log.txt
 pip-delete-this-directory.txt
 logs/
 *.log
+demo_output/raw_video/
+
 
 
 # Unit test / coverage reports
