@@ -13,36 +13,41 @@ from procureguard.core.models import AgentState, ProcurementRequest
 from procureguard.policy.engine import PolicyEngine
 from procureguard.suppliers.app import app, register_approval_token
 
-TEST_SERVER_PORT = 8899
-BASE_URL = f"http://localhost:{TEST_SERVER_PORT}"
+def get_free_port() -> int:
+    """Find a random available port on localhost."""
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 @pytest.fixture(scope="module")
 def live_supplier_server():
-    """Run mock supplier FastAPI app on a dedicated test port in a background thread."""
+    """Run mock supplier FastAPI app on an ephemeral free port in a background thread."""
     import socket
+    test_port = get_free_port()
 
     def run_app():
-        uvicorn.run(app, host="127.0.0.1", port=TEST_SERVER_PORT, log_level="error")
+        uvicorn.run(app, host="127.0.0.1", port=test_port, log_level="error")
 
     thread = threading.Thread(target=run_app, daemon=True)
     thread.start()
 
     # Poll port until accepting connections
-    deadline = time.time() + 5.0
+    deadline = time.time() + 8.0
     connected = False
     while time.time() < deadline:
         try:
-            with socket.create_connection(("127.0.0.1", TEST_SERVER_PORT), timeout=0.2):
+            with socket.create_connection(("127.0.0.1", test_port), timeout=0.2):
                 connected = True
                 break
         except (OSError, ConnectionRefusedError):
             time.sleep(0.1)
 
     if not connected:
-        raise RuntimeError(f"Server failed to start on port {TEST_SERVER_PORT}")
+        raise RuntimeError(f"Server failed to start on port {test_port}")
 
-    yield f"http://127.0.0.1:{TEST_SERVER_PORT}"
+    yield f"http://127.0.0.1:{test_port}"
 
 
 @pytest.fixture
