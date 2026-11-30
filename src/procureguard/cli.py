@@ -44,26 +44,24 @@ def serve_services(args):
     print(f"🚀 Starting ProcureGuard Mock Suppliers on http://localhost:{args.suppliers_port}...")
     print(f"📊 Starting ProcureGuard Live Dashboard on http://localhost:{args.dashboard_port}...")
 
-    # Run suppliers on specified port and dashboard on specified port
-    import multiprocessing
-
-    def run_suppliers():
-        uvicorn.run(suppliers_app, host="127.0.0.1", port=args.suppliers_port, log_level="info")
-
-    def run_dashboard():
-        uvicorn.run(dashboard_app, host="127.0.0.1", port=args.dashboard_port, log_level="info")
-
-    p1 = multiprocessing.Process(target=run_suppliers)
-    p2 = multiprocessing.Process(target=run_dashboard)
-    p1.start()
-    p2.start()
+    async def run_both():
+        config1 = uvicorn.Config(suppliers_app, host="127.0.0.1", port=args.suppliers_port, log_level="info")
+        config2 = uvicorn.Config(dashboard_app, host="127.0.0.1", port=args.dashboard_port, log_level="info")
+        server1 = uvicorn.Server(config1)
+        server2 = uvicorn.Server(config2)
+        t1 = asyncio.create_task(server1.serve())
+        t2 = asyncio.create_task(server2.serve())
+        try:
+            await asyncio.gather(t1, t2)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            server1.should_exit = True
+            server2.should_exit = True
+            await asyncio.gather(t1, t2, return_exceptions=True)
 
     try:
-        p1.join()
-        p2.join()
+        asyncio.run(run_both())
     except KeyboardInterrupt:
-        p1.terminate()
-        p2.terminate()
+        print("\n👋 ProcureGuard services stopped.")
 
 
 def verify_audit(args):
