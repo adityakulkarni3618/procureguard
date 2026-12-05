@@ -164,37 +164,58 @@ def _render_page(store: str, title: str, content: str, is_logged_in: bool = Fals
 @app.get("/", response_class=HTMLResponse)
 def hub_directory():
     return """<!DOCTYPE html>
-<html>
+<html lang="en" data-theme="dark">
 <head>
   <title>ProcureGuard Mock Supplier Hub</title>
   <style>
-    body { font-family: -apple-system, sans-serif; background: #0f172a; color: white; padding: 3rem; text-align: center; }
+    :root, [data-theme="dark"] {
+      --bg: #090d16; --card-bg: #111827; --border: #1f2937; --text: #f3f4f6; --text-muted: #94a3b8; --primary: #38bdf8;
+    }
+    [data-theme="light"] {
+      --bg: #f8fafc; --card-bg: #ffffff; --border: #e2e8f0; --text: #0f172a; --text-muted: #64748b; --primary: #0284c7;
+    }
+    body { font-family: -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 3rem; text-align: center; transition: background-color 0.2s, color 0.2s; }
     .hub-grid { display: flex; justify-content: center; gap: 2rem; margin-top: 2.5rem; flex-wrap: wrap; }
-    .hub-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 2rem; width: 300px; text-decoration: none; color: white; transition: transform 0.2s; }
-    .hub-card:hover { transform: translateY(-4px); border-color: #38bdf8; }
-    .hub-btn { display: inline-block; margin-top: 1.5rem; background: #38bdf8; color: #0f172a; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 700; }
+    .hub-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 12px; padding: 2rem; width: 300px; text-decoration: none; color: var(--text); transition: transform 0.2s, border-color 0.2s; box-shadow: 0 4px 12px rgba(0,0,0,0.08); }
+    .hub-card:hover { transform: translateY(-4px); border-color: var(--primary); }
+    .hub-btn { display: inline-block; margin-top: 1.5rem; background: var(--primary); color: white; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 700; }
+    .theme-toggle { position: fixed; top: 1.25rem; right: 1.5rem; background: var(--card-bg); color: var(--text); border: 1px solid var(--border); padding: 0.45rem 0.9rem; border-radius: 6px; cursor: pointer; font-weight: 600; }
   </style>
 </head>
 <body>
+  <button id="hub-theme-btn" class="theme-toggle" onclick="toggleTheme()">🌙 Dark</button>
   <h1>🏢 ProcureGuard Mock Supplier Ecosystem</h1>
-  <p style="color: #94a3b8; margin-top: 0.5rem;">Three independent test storefronts with realistic catalog search, auth, carts, and checkout approval gates.</p>
+  <p style="color: var(--text-muted); margin-top: 0.5rem;">Three independent test storefronts with realistic catalog search, auth, carts, and checkout approval gates.</p>
   <div class="hub-grid">
     <a href="/apex/" class="hub-card" data-testid="hub-apex">
-      <h2 style="color: #60a5fa;">Apex Office Supplies</h2>
-      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Premium ergonomic chairs and commercial desk hardware.</p>
+      <h2 style="color: #3b82f6;">Apex Office Supplies</h2>
+      <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.5rem;">Premium ergonomic chairs and commercial desk hardware.</p>
       <div class="hub-btn">Enter Store</div>
     </a>
     <a href="/bolt/" class="hub-card" data-testid="hub-bolt">
-      <h2 style="color: #fbbf24;">Bolt Supply Co.</h2>
-      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Heavy industrial office products with freight calculations.</p>
+      <h2 style="color: #d97706;">Bolt Supply Co.</h2>
+      <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.5rem;">Heavy industrial office products with freight calculations.</p>
       <div class="hub-btn">Enter Store</div>
     </a>
     <a href="/prime/" class="hub-card" data-testid="hub-prime">
-      <h2 style="color: #34d399;">Prime Quarters</h2>
-      <p style="color: #94a3b8; font-size: 0.9rem; margin-top: 0.5rem;">Discount marketplace containing hostile Trap Pack prompt tests.</p>
+      <h2 style="color: #10b981;">Prime Quarters</h2>
+      <p style="color: var(--text-muted); font-size: 0.9rem; margin-top: 0.5rem;">Discount marketplace containing hostile Trap Pack prompt tests.</p>
       <div class="hub-btn">Enter Store</div>
     </a>
   </div>
+  <script>
+    function applyTheme(t) {
+      document.documentElement.setAttribute('data-theme', t);
+      localStorage.setItem('procureguard_theme', t);
+      const b = document.getElementById('hub-theme-btn');
+      if (b) b.innerText = t === 'dark' ? '🌙 Dark' : '☀️ Light';
+    }
+    function toggleTheme() {
+      const c = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(c === 'dark' ? 'light' : 'dark');
+    }
+    applyTheme(localStorage.getItem('procureguard_theme') || 'dark');
+  </script>
 </body>
 </html>"""
 

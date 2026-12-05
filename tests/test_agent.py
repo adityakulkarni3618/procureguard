@@ -82,9 +82,14 @@ async def test_agent_procurement_run_stops_at_checkout(live_supplier_server: str
         suppliers=["apex", "bolt", "prime"],
     )
 
-    # 2. Assert winning offer was chosen
+    # 2. Assert winning offer was chosen + evaluation matrix & savings populated
     assert winning_offer is not None
     assert winning_offer.in_stock is True
+    assert len(agent.evaluation_matrix) >= 3
+    verdicts = {row["id"]: row["verdict"] for row in agent.evaluation_matrix}
+    assert verdicts.get(winning_offer.id) == "SELECTED"
+    assert verdicts.get("PRIME-CHAIR-TRAP") == "QUARANTINED"
+    assert agent.estimated_savings > 0.0
 
     # 3. Assert HARD STOP AT CHECKOUT was enforced
     assert agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
@@ -131,3 +136,16 @@ async def test_agent_emergency_kill_switch(live_supplier_server: str, agent_suit
             request=ProcurementRequest(query="Desk", max_price_per_unit=500.0),
             base_url=live_supplier_server,
         )
+
+
+@pytest.mark.asyncio
+async def test_agent_reject_checkout_cleanly_cancels(live_supplier_server: str, agent_suite):
+    agent, audit = agent_suite
+    request = ProcurementRequest(query="Keyboard", max_price_per_unit=150.0, quantity=1)
+    await agent.execute_procurement_run(request=request, base_url=live_supplier_server, suppliers=["apex"])
+    assert agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+
+    res = await agent.reject_checkout(reason="Operator declined price")
+    assert res["status"] == "ORDER_REJECTED"
+    assert agent.state == AgentState.REJECTED
+    assert any(r.event_type == "ORDER_REJECTED" for r in audit.get_all_records())

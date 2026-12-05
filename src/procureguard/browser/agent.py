@@ -45,6 +45,8 @@ class ProcureGuardAgent:
         self.active_page: Optional[Page] = None
         self.order_result: Optional[dict] = None
         self.latest_screenshot: Optional[bytes] = None
+        self.evaluation_matrix: List[dict] = []
+        self.estimated_savings: float = 0.0
         self._killed: bool = False
 
     async def _capture_screenshot(self, page: Page) -> None:
@@ -92,45 +94,74 @@ class ProcureGuardAgent:
         all_candidates: List[ProductListing] = []
 
         try:
-            # 1. Search and extract listings from each supplier store
+            # 1. Search and extract listings from each supplier store concurrently
             self.state = AgentState.EXTRACTING
             encoded_q = quote_plus(request.query)
+            await self.controller.start()
 
-            for store in target_suppliers:
+            async def _extract_single_store(store: str) -> List[ProductListing]:
                 self._assert_not_killed()
                 store_url = f"{base_url}/{store}/?q={encoded_q}"
                 self.policy.validate_domain(store_url)
 
                 page = await self.controller.new_page()
-                self.audit.log("BROWSER_NAVIGATE", "agent", {"vendor": store, "url": store_url})
+                try:
+                    self.audit.log("BROWSER_NAVIGATE", "agent", {"vendor": store, "url": store_url})
+                    await page.goto(store_url, wait_until="domcontentloaded")
+                    await self._capture_screenshot(page)
+                    meta_name = f"{store.title()} Store"
+                    listings = await SupplierExtractor.extract_catalog_listings(page, meta_name)
+                    self.audit.log(
+                        "LISTINGS_EXTRACTED",
+                        "agent",
+                        {"vendor": store, "count": len(listings)},
+                    )
+                    return listings
+                finally:
+                    await page.close()
 
-                await page.goto(store_url, wait_until="domcontentloaded")
-                await self._capture_screenshot(page)
-                meta_name = f"{store.title()} Store"
-                listings = await SupplierExtractor.extract_catalog_listings(page, meta_name)
-                all_candidates.extend(listings)
-
-                self.audit.log(
-                    "LISTINGS_EXTRACTED",
-                    "agent",
-                    {"vendor": store, "count": len(listings)},
-                )
-                await page.close()
+            per_store_results = await asyncio.gather(*(_extract_single_store(s) for s in target_suppliers))
+            for store_listings in per_store_results:
+                all_candidates.extend(store_listings)
 
             self.extracted_listings = all_candidates
 
             # 2. Evaluate and rank offers through policy engine
             self._assert_not_killed()
             self.state = AgentState.EVALUATING
-            ranked = self.policy.filter_and_rank_listings(all_candidates, request)
+            ranked, matrix = self.policy.evaluate_listings_with_report(all_candidates, request)
+            self.evaluation_matrix = matrix
 
             if not ranked:
+                self.estimated_savings = 0.0
+                self.audit.log(
+                    "EVALUATION_MATRIX",
+                    "agent",
+                    {"matrix": matrix, "savings": 0.0, "traps_blocked": len(self.policy.quarantined_items)},
+                )
                 self.state = AgentState.FAILED
                 msg = f"No compliant offers found matching '{request.query}' within budget and safety rules."
                 self.audit.log("AGENT_RUN_FAILED", "agent", {"reason": msg})
                 raise PolicyViolationError(msg)
 
             self.winning_offer = ranked[0]
+            if len(ranked) > 1:
+                max_compliant = max(c.total_landed_cost for c in ranked)
+                self.estimated_savings = round(max(0.0, max_compliant - self.winning_offer.total_landed_cost), 2)
+            else:
+                self.estimated_savings = round(
+                    max(0.0, request.max_price_per_unit - self.winning_offer.total_landed_cost), 2
+                )
+
+            self.audit.log(
+                "EVALUATION_MATRIX",
+                "agent",
+                {
+                    "matrix": matrix,
+                    "savings": self.estimated_savings,
+                    "traps_blocked": len(self.policy.quarantined_items),
+                },
+            )
             self.audit.log(
                 "OFFER_SELECTED",
                 "agent",
@@ -140,6 +171,7 @@ class ProcureGuardAgent:
                     "unit_price": self.winning_offer.price,
                     "shipping": self.winning_offer.shipping_fee,
                     "total_landed_cost": self.winning_offer.total_landed_cost,
+                    "estimated_savings": self.estimated_savings,
                 },
             )
 
@@ -221,7 +253,22 @@ class ProcureGuardAgent:
             if not self._killed:
                 self.state = AgentState.FAILED
                 self.audit.log("AGENT_ERROR", "agent", {"error": str(e)})
+                await self.controller.close()
             raise
+
+    async def reject_checkout(self, reason: str = "Human operator rejected checkout") -> dict:
+        """Cleanly cancel a halted checkout without submitting the order."""
+        self._assert_not_killed()
+        self.state = AgentState.REJECTED
+        result = {
+            "status": "ORDER_REJECTED",
+            "reason": reason,
+            "vendor": self.cart_state.vendor_name if self.cart_state else None,
+            "grand_total": self.cart_state.grand_total if self.cart_state else 0.0,
+        }
+        self.audit.log("ORDER_REJECTED", "human_operator", result)
+        await self.controller.close()
+        return result
 
     async def approve_and_finalize(self, approval_token: str, expected_token: str) -> dict:
         """

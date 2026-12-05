@@ -69,6 +69,9 @@ def test_dashboard_themes_i18n_and_interactive_endpoints(dash_client: TestClient
     assert 'id="slider-price"' in html
     assert 'id="slider-budget"' in html
     assert 'id="quarantine-card"' in html
+    assert 'id="pipeline-stepper"' in html
+    assert 'id="matrix-body"' in html
+    assert 'id="reject-btn"' in html
 
     # 2. Verify translations endpoint covers all 6 languages with consistent keys
     trans_res = dash_client.get("/api/translations")
@@ -107,3 +110,25 @@ def test_dashboard_themes_i18n_and_interactive_endpoints(dash_client: TestClient
 
     verify_clean = dash_client.get("/api/verify").json()
     assert verify_clean["is_valid"] is True
+
+    # 6. Verify persistent runs, watchlist CRUD, scheduler toggle, reject guard, and audit export
+    runs_res = dash_client.get("/api/runs")
+    assert runs_res.status_code == 200
+    assert "runs" in runs_res.json()
+
+    wl_create = dash_client.post("/api/watchlist", json={"query": "Desk", "max_price": 350.0, "quantity": 1, "interval_seconds": 45})
+    assert wl_create.status_code == 200
+    wl_id = wl_create.json()["id"]
+
+    wl_list = dash_client.get("/api/watchlist").json()
+    assert any(item["id"] == wl_id for item in wl_list["items"])
+
+    wl_del = dash_client.delete(f"/api/watchlist/{wl_id}")
+    assert wl_del.status_code == 200
+
+    export_res = dash_client.get("/api/audit/export")
+    assert export_res.status_code == 200
+    assert "GENESIS" in export_res.text
+
+    reject_idle = dash_client.post("/api/reject", json={"reason": "No active checkout"})
+    assert reject_idle.status_code == 400

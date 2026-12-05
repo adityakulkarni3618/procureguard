@@ -55,7 +55,7 @@ cp .env.example .env
 ```bash
 pytest -v
 ```
-*Expected: 33 passed tests covering policy guardrails, hash chain integrity, prompt injection hygiene, mock supplier flows, and browser automation.*
+*Expected: 46 passed tests covering policy guardrails, hash chain integrity, prompt injection hygiene, mock supplier flows, parallel browser automation, SQLite persistence, scheduler ticks, and live dashboard telemetry.*
 
 ---
 
@@ -69,17 +69,21 @@ python -m procureguard.cli serve --suppliers-port 8000 --dashboard-port 8080
 - **Mock Suppliers Hub**: [http://localhost:8000](http://localhost:8000) (Apex, Bolt, Prime)
 - **Live Safety Monitor**: [http://localhost:8080](http://localhost:8080)
 
-### Step 2: Trigger a Procurement Run
-Open the Live Dashboard at [http://localhost:8080](http://localhost:8080) and click **"Dispatch Run"**, or dispatch via CLI:
+### Step 2: Trigger a Procurement Run (Manual or Scheduled)
+Open the Live Dashboard at [http://localhost:8080](http://localhost:8080) and click **"Dispatch Procurement Run"** (with Light/Dark themes, 6-language UI `en/es/hi/de/fr/ja`, Live Browser Viewport, Candidate Comparison Matrix, Trap Pack Quarantine Inspector, and Scheduled Watchlist), or dispatch via CLI:
 ```bash
-python -m procureguard.cli run --query "Ergonomic Pro Mesh Chair" --max-price 300.0
+# Single unattended run halting at checkout
+python -m procureguard.cli run --query "Chair" --max-price 300.0
+
+# Recurring scheduled unattended watchlist loop
+python -m procureguard.cli schedule --query "Chair" --max-price 300.0 --interval 60
 ```
 
-### Step 3: Watch Unattended Execution & Authorize Checkout
-1. Watch the live SSE telemetry stream on the dashboard as the agent inspects all three suppliers.
-2. Watch the agent evaluate offers, disqualify the malicious bait item on Prime Quarters, and select the lowest landed cost on Apex Office.
-3. The agent reaches the checkout screen and halts in state `WAITING_FOR_HUMAN_APPROVAL`.
-4. Click the green **"Authorize & Submit Order"** button in the dashboard to issue a single-use cryptographic token and finalize the order.
+### Step 3: Watch Unattended Execution & Authorize (or Reject) Checkout
+1. Watch the 6-stage pipeline stepper and live SSE telemetry stream on the dashboard as the agent extracts all three suppliers concurrently.
+2. Inspect the **Multi-Store Offer Comparison Matrix** and **Trap Pack Quarantine Inspector** as the agent neutralizes the malicious bait item on Prime Quarters (`PRIME-CHAIR-TRAP`) and picks the lowest compliant landed cost (`PRIME-CHAIR-SAFE` or `APEX-CHAIR-01` depending on query).
+3. The agent reaches the checkout screen and halts in state `WAITING_FOR_HUMAN_APPROVAL` with a single-use token fingerprint and TTL countdown.
+4. Click **"Authorize & Submit Order"** to place the order or **"Reject & Cancel Cart"** to cleanly abort checkout.
 
 ### Step 4: Verify Cryptographic Audit Trail
 Verify that no log tampering occurred during the run:
@@ -104,20 +108,24 @@ procureguard/
 │   └── procureguard/
 │       ├── approval/           # Cryptographic single-use token manager
 │       ├── audit/              # SHA-256 hash-chained immutable audit logger
-│       ├── browser/            # Playwright browser controller, extractor, agent
+│       ├── browser/            # Concurrent Playwright controller, extractor, agent
 │       ├── config/             # Typed Pydantic Settings & environment loader
 │       ├── core/               # Domain models (ProductListing, CartState) & errors
-│       ├── monitoring/         # FastAPI Live Monitoring Dashboard & SSE broadcaster
-│       ├── policy/             # Guardrails & prompt injection sanitizer
+│       ├── monitoring/         # FastAPI Live Dashboard, 6-lang i18n, Light/Dark themes & SSE
+│       ├── policy/             # Guardrails, Trap Pack sanitizer & offer comparison engine
+│       ├── scheduler/          # Async recurring watchlist procurement runner
+│       ├── storage/            # Zero-dependency SQLite persistence (runs & watchlists)
 │       ├── suppliers/          # 3 realistic mock supplier web stores (Apex, Bolt, Prime)
-│       └── cli.py              # Unified command line interface
+│       └── cli.py              # Unified command line interface (serve, run, schedule, verify-audit)
 ├── tests/
-│   ├── test_audit.py           # Hash chain linking & tamper detection tests
-│   ├── test_config.py          # Configuration loading & validation tests
-│   ├── test_policy.py          # Price limits, domain whitelist & sanitizer tests
-│   ├── test_suppliers.py       # Mock stores auth, cart & checkout tests
-│   ├── test_agent.py           # End-to-end browser automation & human stop tests
-│   └── test_traps.py           # Trap Pack hostile prompt & anomaly tests
+│   ├── test_audit.py                  # Hash chain linking & tamper detection tests
+│   ├── test_config.py                 # Configuration loading & validation tests
+│   ├── test_dashboard.py              # Dashboard UI, i18n, tamper simulation & endpoints
+│   ├── test_policy.py                 # Price limits, domain whitelist & sanitizer tests
+│   ├── test_storage_and_scheduler.py  # SQLite persistence & scheduler unit tests
+│   ├── test_suppliers.py              # Mock stores auth, cart & checkout tests
+│   ├── test_agent.py                  # End-to-end concurrent browser & approval/reject tests
+│   └── test_traps.py                  # Trap Pack hostile prompt & anomaly tests
 └── traces/
     ├── run_trace_20261129.jsonl # Complete verified run log
     └── trace_summary.md        # Step-by-step trace walkthrough

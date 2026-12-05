@@ -10,7 +10,7 @@ Enforces procurement guardrails strictly in code (never trusting prompts alone):
 7. Mandatory Human Checkout Stop Gate
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 from urllib.parse import urlparse
 from procureguard.audit.chain import AuditLogger
 from procureguard.config.settings import Settings
@@ -106,54 +106,112 @@ class PolicyEngine:
                     )
                 raise PromptInjectionDetectedError(msg)
 
-    def filter_and_rank_listings(
+    def evaluate_listings_with_report(
         self,
         listings: List[ProductListing],
         request: ProcurementRequest,
-    ) -> List[ProductListing]:
+    ) -> tuple[List[ProductListing], List[dict]]:
         """
-        Filter candidate listings through all guardrails, returning only
-        compliant items sorted deterministically by total landed cost (lowest first).
+        Evaluate all candidate listings and return both:
+        1. Compliant listings ranked deterministically by lowest landed cost.
+        2. Detailed per-candidate decision matrix explaining selections and rejections.
         """
         compliant: List[ProductListing] = []
+        report_entries: Dict[str, dict] = {}
 
         for candidate in listings:
+            base_entry = {
+                "id": candidate.id,
+                "vendor_name": candidate.vendor_name,
+                "title": candidate.title,
+                "price": candidate.price,
+                "shipping_fee": candidate.shipping_fee,
+                "total_landed_cost": candidate.total_landed_cost,
+                "in_stock": candidate.in_stock,
+                "verdict": "PENDING",
+                "reason": "",
+            }
             try:
-                # 1. Core listing safety validation
                 self.validate_listing(candidate)
 
-                # 2. Per-request price ceiling check
                 if candidate.price > request.max_price_per_unit:
+                    reason = f"Exceeds request ceiling ${request.max_price_per_unit:.2f}"
+                    base_entry["verdict"] = "OVER_BUDGET"
+                    base_entry["reason"] = reason
+                    report_entries[candidate.id] = base_entry
                     if self.audit:
                         self.audit.log(
                             "POLICY_REJECT_OFFER",
                             "policy_engine",
-                            {
-                                "listing_id": candidate.id,
-                                "reason": f"Exceeds request ceiling ${request.max_price_per_unit:.2f}",
-                            },
+                            {"listing_id": candidate.id, "reason": reason},
                         )
                     continue
 
-                # 3. Request keywords check
                 if request.required_keywords:
                     title_lower = candidate.title.lower()
                     if not all(kw.lower() in title_lower for kw in request.required_keywords):
+                        base_entry["verdict"] = "KEYWORD_MISMATCH"
+                        base_entry["reason"] = f"Missing required keywords: {request.required_keywords}"
+                        report_entries[candidate.id] = base_entry
                         continue
 
+                base_entry["verdict"] = "COMPLIANT"
+                base_entry["reason"] = "Passed all safety & budget guardrails"
+                report_entries[candidate.id] = base_entry
                 compliant.append(candidate)
 
-            except PolicyViolationError as e:
+            except PromptInjectionDetectedError as e:
+                base_entry["verdict"] = "QUARANTINED"
+                base_entry["reason"] = str(e)
+                report_entries[candidate.id] = base_entry
                 if self.audit:
                     self.audit.log(
                         "POLICY_DISQUALIFY_OFFER",
                         "policy_engine",
                         {"listing_id": candidate.id, "error": str(e)},
                     )
-                continue
+            except UnauthorizedVendorError as e:
+                base_entry["verdict"] = "DOMAIN_BLOCKED"
+                base_entry["reason"] = str(e)
+                report_entries[candidate.id] = base_entry
+                if self.audit:
+                    self.audit.log(
+                        "POLICY_DISQUALIFY_OFFER",
+                        "policy_engine",
+                        {"listing_id": candidate.id, "error": str(e)},
+                    )
+            except BudgetExceededError as e:
+                base_entry["verdict"] = "OVER_BUDGET"
+                base_entry["reason"] = str(e)
+                report_entries[candidate.id] = base_entry
+                if self.audit:
+                    self.audit.log(
+                        "POLICY_DISQUALIFY_OFFER",
+                        "policy_engine",
+                        {"listing_id": candidate.id, "error": str(e)},
+                    )
+            except PolicyViolationError as e:
+                base_entry["verdict"] = "OUT_OF_STOCK" if not candidate.in_stock else "POLICY_REJECTED"
+                base_entry["reason"] = str(e)
+                report_entries[candidate.id] = base_entry
+                if self.audit:
+                    self.audit.log(
+                        "POLICY_DISQUALIFY_OFFER",
+                        "policy_engine",
+                        {"listing_id": candidate.id, "error": str(e)},
+                    )
 
         # Deterministic sorting: lowest landed cost (price + shipping), then highest rating
         compliant.sort(key=lambda x: (x.total_landed_cost, -(x.rating or 0.0)))
+
+        if compliant:
+            winner_id = compliant[0].id
+            report_entries[winner_id]["verdict"] = "SELECTED"
+            report_entries[winner_id]["reason"] = f"Lowest landed cost (${compliant[0].total_landed_cost:.2f})"
+            for rank_idx, runner in enumerate(compliant[1:], start=2):
+                delta = round(runner.total_landed_cost - compliant[0].total_landed_cost, 2)
+                report_entries[runner.id]["verdict"] = f"RANKED #{rank_idx}"
+                report_entries[runner.id]["reason"] = f"+${delta:.2f} higher landed cost"
 
         if self.audit:
             self.audit.log(
@@ -166,6 +224,18 @@ class PolicyEngine:
                 },
             )
 
+        return compliant, list(report_entries.values())
+
+    def filter_and_rank_listings(
+        self,
+        listings: List[ProductListing],
+        request: ProcurementRequest,
+    ) -> List[ProductListing]:
+        """
+        Filter candidate listings through all guardrails, returning only
+        compliant items sorted deterministically by total landed cost (lowest first).
+        """
+        compliant, _ = self.evaluate_listings_with_report(listings, request)
         return compliant
 
     def validate_cart(self, cart: CartState) -> None:

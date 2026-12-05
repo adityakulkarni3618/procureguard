@@ -32,11 +32,61 @@ def run_agent(args):
     async def _run():
         winning = await agent.execute_procurement_run(req, base_url=args.suppliers_url)
         print(f"\n✅ Winning offer selected: {winning.title} from {winning.vendor_name}")
-        print(f"💰 Landed Cost: ${winning.total_landed_cost:.2f} (Price: ${winning.price:.2f} + Shipping: ${winning.shipping_fee:.2f})")
+        print(
+            f"💰 Landed Cost: ${winning.total_landed_cost:.2f} "
+            f"(Price: ${winning.price:.2f} + Shipping: ${winning.shipping_fee:.2f}) "
+            f"| Est. Savings: ${agent.estimated_savings:.2f}"
+        )
+        print(f"🛡️ Candidates evaluated: {len(agent.evaluation_matrix)} | Traps quarantined: {len(policy.quarantined_items)}")
         print("\n⚠️ HALTED AT CHECKOUT: Human approval required before order placement.")
         print(f"Audit log updated at: {settings.audit_log_path}")
 
     asyncio.run(_run())
+
+
+def schedule_agent(args):
+    """Run ProcureGuard on a recurring unattended schedule."""
+    settings = load_config(overrides={"headless": not args.headed})
+    from procureguard.audit.chain import AuditLogger
+
+    audit = AuditLogger(settings.audit_log_path)
+    req = ProcurementRequest(
+        query=args.query,
+        max_price_per_unit=args.max_price,
+        quantity=args.quantity,
+    )
+
+    print(
+        f"\n⏱️ Starting ProcureGuard Scheduler for '{args.query}' "
+        f"(every {args.interval}s, max_price=${args.max_price:.2f})..."
+    )
+
+    async def _loop():
+        cycle = 0
+        while True:
+            cycle += 1
+            policy = PolicyEngine(settings, audit)
+            agent = ProcureGuardAgent(settings, policy, audit)
+            print(f"\n[Cycle #{cycle}] Scanning stores for '{req.query}'...")
+            try:
+                winning = await agent.execute_procurement_run(req, base_url=args.suppliers_url)
+                print(
+                    f"✅ [Cycle #{cycle}] Best Offer: {winning.title} ({winning.vendor_name}) "
+                    f"@ ${winning.total_landed_cost:.2f} | Halted at Checkout Gate."
+                )
+                await agent.controller.close()
+            except Exception as exc:
+                print(f"⚠️ [Cycle #{cycle}] Run ended: {exc}")
+
+            if args.max_cycles > 0 and cycle >= args.max_cycles:
+                print("\n🏁 Scheduled cycles completed.")
+                break
+            await asyncio.sleep(args.interval)
+
+    try:
+        asyncio.run(_loop())
+    except KeyboardInterrupt:
+        print("\n👋 ProcureGuard scheduler stopped.")
 
 
 def serve_services(args):
@@ -98,6 +148,17 @@ def main():
     verify_parser = subparsers.add_parser("verify-audit", help="Verify hash-chain integrity")
     verify_parser.add_argument("--path", default="logs/audit_trail.jsonl", help="Path to audit ledger")
     verify_parser.set_defaults(func=verify_audit)
+
+    # schedule command
+    sched_parser = subparsers.add_parser("schedule", help="Run unattended scheduled procurement checks")
+    sched_parser.add_argument("--query", "-q", default="Chair", help="Search item")
+    sched_parser.add_argument("--max-price", "-p", type=float, default=300.0, help="Max unit budget")
+    sched_parser.add_argument("--quantity", "-n", type=int, default=1, help="Quantity")
+    sched_parser.add_argument("--interval", "-i", type=int, default=60, help="Interval in seconds")
+    sched_parser.add_argument("--max-cycles", type=int, default=0, help="Max cycles (0 = continuous)")
+    sched_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Suppliers hub base URL")
+    sched_parser.add_argument("--headed", action="store_true", help="Run headed browser")
+    sched_parser.set_defaults(func=schedule_agent)
 
     args = parser.parse_args()
     args.func(args)

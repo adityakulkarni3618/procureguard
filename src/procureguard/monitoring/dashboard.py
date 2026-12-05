@@ -1,21 +1,45 @@
-"""Live Monitoring Dashboard, i18n Localization, Visual Inspector, and SSE Telemetry for ProcureGuard."""
+"""Live Monitoring Dashboard, i18n Localization, Visual Inspector, Scheduler, and SSE Telemetry for ProcureGuard."""
 
 import asyncio
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 from typing import AsyncGenerator, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from procureguard.approval.token_manager import TokenManager
-from procureguard.audit.chain import AuditLogger, AuditRecord, compute_record_hash, verify_records_chain
+from procureguard.approval.token_manager import ApprovalToken, TokenManager
+from procureguard.audit.chain import AuditLogger, AuditRecord, verify_records_chain
 from procureguard.browser.agent import ProcureGuardAgent
 from procureguard.config.settings import Settings
 from procureguard.core.models import AgentState, ProcurementRequest
 from procureguard.monitoring.i18n import TRANSLATIONS
 from procureguard.policy.engine import PolicyEngine
+from procureguard.scheduler.runner import ProcurementScheduler
+from procureguard.storage.store import PersistenceStore
 
-dashboard_app = FastAPI(title="ProcureGuard Live Monitor", version="0.2.0")
+dashboard_app = FastAPI(title="ProcureGuard Live Monitor", version="0.3.0")
+
+
+class DispatchPayload(BaseModel):
+    query: str
+    max_price: float = 300.0
+    max_total_budget: float = 600.0
+    quantity: int = 1
+    strict_quarantine: bool = True
+    suppliers_base_url: str = "http://localhost:8000"
+
+
+class WatchlistPayload(BaseModel):
+    query: str
+    max_price: float = 300.0
+    quantity: int = 1
+    interval_seconds: int = 60
+
+
+class RejectPayload(BaseModel):
+    reason: str = "Rejected by human operator at checkout gate"
 
 
 class DashboardContext:
@@ -23,15 +47,19 @@ class DashboardContext:
         self.settings = Settings()
         self.audit = AuditLogger(self.settings.audit_log_path)
         self._orig_audit_log = self.audit.log
+        db_path = Path(self.settings.audit_log_path).parent / "procureguard.db"
+        self.store = PersistenceStore(db_path=db_path)
         self.policy = PolicyEngine(self.settings, self.audit)
         self.agent: Optional[ProcureGuardAgent] = None
         self.token_manager = TokenManager()
         self.sse_subscribers: List[asyncio.Queue] = []
         self.pending_approval_token: Optional[str] = None
-        self.last_winning_offer: Optional[dict] = None
+        self.pending_token_record: Optional[ApprovalToken] = None
+        self.active_run_id: Optional[int] = None
         self.is_killed: bool = False
         self.simulated_tamper_active: bool = False
         self.tampered_records: Optional[List[AuditRecord]] = None
+        self.scheduler = ProcurementScheduler(self.store, self._scheduled_dispatch, poll_interval_seconds=5.0)
 
     def broadcast(self, event_type: str, data: dict) -> None:
         """Push real-time event to all connected dashboard SSE streams."""
@@ -42,17 +70,109 @@ class DashboardContext:
             except Exception:
                 self.sse_subscribers.remove(queue)
 
+    def _is_busy(self) -> bool:
+        if not self.agent:
+            return False
+        return self.agent.state in {
+            AgentState.NAVIGATING,
+            AgentState.EXTRACTING,
+            AgentState.EVALUATING,
+            AgentState.ADDING_TO_CART,
+            AgentState.WAITING_FOR_HUMAN_APPROVAL,
+        }
+
+    async def _scheduled_dispatch(self, query: str, max_price: float, quantity: int) -> bool:
+        """Scheduler callback dispatching a background run when idle."""
+        if self._is_busy():
+            return False
+        await start_procurement_worker(
+            DispatchPayload(query=query, max_price=max_price, max_total_budget=max(500.0, max_price * quantity + 100.0), quantity=quantity)
+        )
+        return True
+
 
 ctx = DashboardContext()
 
 
-class DispatchPayload(BaseModel):
-    query: str
-    max_price: float = 350.0
-    max_total_budget: float = 500.0
-    quantity: int = 1
-    strict_quarantine: bool = True
-    suppliers_base_url: str = "http://localhost:8000"
+async def start_procurement_worker(payload: DispatchPayload) -> int:
+    """Shared worker launcher for manual dispatch and scheduled watchlist triggers."""
+    ctx.is_killed = False
+    ctx.pending_approval_token = None
+    ctx.pending_token_record = None
+    effective_total = max(payload.max_total_budget, payload.max_price * payload.quantity)
+
+    run_settings = ctx.settings.model_copy(
+        update={
+            "max_item_price": payload.max_price,
+            "max_total_budget": effective_total,
+            "enable_injection_defense": payload.strict_quarantine,
+        }
+    )
+    ctx.policy = PolicyEngine(run_settings, ctx.audit)
+    req = ProcurementRequest(
+        query=payload.query,
+        max_price_per_unit=payload.max_price,
+        quantity=payload.quantity,
+    )
+    ctx.agent = ProcureGuardAgent(run_settings, ctx.policy, ctx.audit)
+    run_id = ctx.store.create_run(payload.query, payload.max_price, payload.quantity)
+    ctx.active_run_id = run_id
+
+    # Hook audit log cleanly without nested wrapper stacking
+    def hooked_log(event_type: str, actor: str, p: Optional[dict] = None) -> AuditRecord:
+        rec = ctx._orig_audit_log(event_type, actor, p)
+        ctx.broadcast(
+            "agent_event",
+            {"event_type": event_type, "actor": actor, "payload": p or {}, "hash": rec.hash},
+        )
+        return rec
+
+    ctx.audit.log = hooked_log
+
+    async def run_worker():
+        try:
+            winning = await ctx.agent.execute_procurement_run(
+                request=req,
+                base_url=payload.suppliers_base_url,
+            )
+            token_rec = ctx.token_manager.issue_token(winning.vendor_name, winning.total_landed_cost)
+            ctx.pending_approval_token = token_rec.token
+            ctx.pending_token_record = token_rec
+            ctx.store.update_run(
+                run_id=run_id,
+                status=str(ctx.agent.state.value),
+                winning_sku=winning.id,
+                winning_vendor=winning.vendor_name,
+                landed_cost=ctx.agent.cart_state.grand_total if ctx.agent.cart_state else winning.total_landed_cost,
+                savings_amount=ctx.agent.estimated_savings,
+                candidates_count=len(ctx.agent.extracted_listings),
+                traps_blocked=len(ctx.policy.quarantined_items),
+                evaluation_matrix=ctx.agent.evaluation_matrix,
+            )
+            ctx.broadcast(
+                "agent_event",
+                {
+                    "event_type": "TOKEN_ISSUED",
+                    "actor": "token_manager",
+                    "payload": {
+                        "token_prefix": token_rec.token[:12] + "...",
+                        "expires_at": token_rec.expires_at.isoformat(),
+                    },
+                },
+            )
+        except Exception as e:
+            status_str = "KILLED" if ctx.is_killed else "FAILED"
+            ctx.store.update_run(
+                run_id=run_id,
+                status=status_str,
+                candidates_count=len(ctx.agent.extracted_listings) if ctx.agent else 0,
+                traps_blocked=len(ctx.policy.quarantined_items),
+                evaluation_matrix=ctx.agent.evaluation_matrix if ctx.agent else [],
+            )
+            ctx.broadcast("agent_event", {"event_type": "ERROR", "actor": "system", "payload": {"error": str(e)}})
+
+    asyncio.create_task(run_worker())
+    return run_id
 
 
 PLACEHOLDER_VIEWPORT_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">
@@ -109,7 +229,6 @@ def index():
       --text-muted: #94a3b8;
       --input-bg: #1e293b;
       --log-bg: #030712;
-      --highlight-bg: #1e293b;
       --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.4);
     }}
     [data-theme="light"] {{
@@ -128,57 +247,72 @@ def index():
       --text-muted: #64748b;
       --input-bg: #f1f5f9;
       --log-bg: #f8fafc;
-      --highlight-bg: #f1f5f9;
       --card-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
     }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Segoe UI", sans-serif; transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease; }}
     body {{ background: var(--bg); color: var(--text); padding: 1.5rem; line-height: 1.5; }}
-    header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: 1.25rem; margin-bottom: 1.5rem; background: var(--header-bg); border-radius: 8px; padding: 1.25rem; }}
-    .badge {{ padding: 0.35rem 0.85rem; border-radius: 9999px; font-weight: 700; font-size: 0.85rem; display: inline-flex; align-items: center; gap: 0.5rem; }}
-    .badge-idle {{ background: #374151; color: #9ca3af; }}
+    header {{ display: flex; justify-content: space-between; align-items: center; border: 1px solid var(--border); margin-bottom: 1.25rem; background: var(--header-bg); border-radius: 8px; padding: 1.15rem 1.25rem; gap: 1rem; flex-wrap: wrap; }}
+    .badge {{ padding: 0.35rem 0.85rem; border-radius: 9999px; font-weight: 700; font-size: 0.82rem; display: inline-flex; align-items: center; gap: 0.4rem; }}
+    .badge-idle {{ background: #374151; color: #cbd5e1; }}
     .badge-running {{ background: #0369a1; color: #bae6fd; }}
     .badge-waiting {{ background: #854d0e; color: #fef08a; animation: pulse 1.5s infinite; }}
-    .badge-killed {{ background: #991b1b; color: #fecaca; }}
+    .badge-killed, .badge-rejected {{ background: #991b1b; color: #fecaca; }}
     .badge-completed {{ background: #065f46; color: #a7f3d0; }}
     @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: 0.6; }} }}
-    .btn {{ background: var(--primary); color: #0f172a; border: none; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 0.4rem; }}
-    .btn:hover {{ background: var(--primary-hover); }}
+    .btn {{ background: var(--primary); color: #0f172a; border: none; padding: 0.55rem 1.1rem; border-radius: 6px; font-weight: 700; cursor: pointer; display: inline-flex; align-items: center; gap: 0.4rem; text-decoration: none; }}
+    .btn:hover {{ background: var(--primary-hover); color: white; }}
     .btn-secondary {{ background: var(--input-bg); color: var(--text); border: 1px solid var(--border); }}
-    .btn-secondary:hover {{ border-color: var(--primary); }}
+    .btn-secondary:hover {{ border-color: var(--primary); color: var(--text); }}
     .btn-danger {{ background: var(--danger); color: white; }}
     .btn-danger:hover {{ background: var(--danger-hover); }}
     .btn-success {{ background: var(--success); color: white; }}
-    .btn-sm {{ padding: 0.35rem 0.75rem; font-size: 0.75rem; }}
-    .grid {{ display: grid; grid-template-columns: 2.2fr 1fr; gap: 1.5rem; }}
-    .card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 1.25rem; margin-bottom: 1.5rem; box-shadow: var(--card-shadow); }}
-    h2 {{ font-size: 1.05rem; color: var(--text); margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center; }}
-    #log-stream {{ height: 260px; overflow-y: auto; background: var(--log-bg); padding: 0.75rem; border-radius: 6px; font-size: 0.82rem; border: 1px solid var(--border); }}
-    .log-entry {{ margin-bottom: 0.4rem; border-bottom: 1px solid var(--border-subtle); padding-bottom: 0.2rem; }}
+    .btn-sm {{ padding: 0.35rem 0.7rem; font-size: 0.75rem; }}
+    .grid {{ display: grid; grid-template-columns: 2.15fr 1fr; gap: 1.25rem; }}
+    @media (max-width: 1024px) {{ .grid {{ grid-template-columns: 1fr; }} }}
+    .card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 1.2rem; margin-bottom: 1.25rem; box-shadow: var(--card-shadow); }}
+    h2 {{ font-size: 1.02rem; color: var(--text); margin-bottom: 0.9rem; display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; }}
+    #log-stream {{ height: 220px; overflow-y: auto; background: var(--log-bg); padding: 0.75rem; border-radius: 6px; font-size: 0.8rem; border: 1px solid var(--border); }}
+    .log-entry {{ margin-bottom: 0.35rem; border-bottom: 1px solid var(--border-subtle); padding-bottom: 0.2rem; word-break: break-word; }}
     .hash-chain {{ font-size: 0.75rem; color: var(--text-muted); }}
     .input-field {{ background: var(--input-bg); border: 1px solid var(--border); color: var(--text); padding: 0.55rem; border-radius: 4px; width: 100%; }}
-    .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1.5rem; }}
-    .kpi-card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 1rem; text-align: center; }}
-    .kpi-val {{ font-size: 1.4rem; font-weight: 700; color: var(--primary); }}
-    .kpi-lbl {{ font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; margin-top: 0.2rem; }}
-    .slider-container {{ margin: 0.75rem 0; }}
-    .slider-lbl {{ display: flex; justify-content: space-between; font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.2rem; }}
-    .viewport-preview {{ width: 100%; height: 240px; background: #000; border-radius: 6px; overflow: hidden; position: relative; border: 1px solid var(--border); }}
+    .kpi-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; margin-bottom: 1.25rem; }}
+    @media (max-width: 768px) {{ .kpi-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
+    .kpi-card {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 0.9rem; text-align: center; box-shadow: var(--card-shadow); }}
+    .kpi-val {{ font-size: 1.35rem; font-weight: 700; color: var(--primary); }}
+    .kpi-lbl {{ font-size: 0.72rem; color: var(--text-muted); text-transform: uppercase; margin-top: 0.2rem; }}
+    .slider-container {{ margin: 0.35rem 0; }}
+    .slider-lbl {{ display: flex; justify-content: space-between; font-size: 0.78rem; color: var(--text-muted); margin-bottom: 0.2rem; }}
+    .viewport-preview {{ width: 100%; height: 220px; background: #020617; border-radius: 6px; overflow: hidden; position: relative; border: 1px solid var(--border); }}
     .viewport-img {{ width: 100%; height: 100%; object-fit: contain; }}
+    .stepper {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 0.5rem; margin-bottom: 1.25rem; }}
+    .step {{ background: var(--card-bg); border: 1px solid var(--border); border-radius: 6px; padding: 0.5rem; text-align: center; font-size: 0.72rem; color: var(--text-muted); font-weight: 600; }}
+    .step.active {{ border-color: var(--primary); color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }}
+    .step.done {{ border-color: var(--success); color: var(--success); }}
+    .step.halted {{ border-color: var(--warning); color: var(--warning); }}
+    .chip {{ background: var(--input-bg); color: var(--text-muted); border: 1px solid var(--border); border-radius: 9999px; padding: 0.2rem 0.65rem; font-size: 0.74rem; cursor: pointer; }}
+    .chip:hover {{ border-color: var(--primary); color: var(--primary); }}
+    table.matrix {{ width: 100%; border-collapse: collapse; font-size: 0.78rem; }}
+    table.matrix th, table.matrix td {{ padding: 0.5rem; border-bottom: 1px solid var(--border); text-align: left; }}
+    table.matrix th {{ color: var(--text-muted); font-weight: 600; background: var(--input-bg); }}
+    .tag {{ display: inline-block; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }}
+    .tag-win {{ background: #065f46; color: #a7f3d0; }}
+    .tag-trap {{ background: #7f1d1d; color: #fecaca; }}
+    .tag-warn {{ background: #78350f; color: #fde68a; }}
+    .tag-muted {{ background: var(--input-bg); color: var(--text-muted); }}
   </style>
 </head>
 <body>
   <header>
     <div>
-      <h1 style="font-size: 1.35rem; display: flex; align-items: center; gap: 0.5rem;">
+      <h1 style="font-size: 1.3rem; display: flex; align-items: center; gap: 0.5rem;">
         <span>🛡️</span> <span id="t-title">ProcureGuard Live Safety Monitor</span>
       </h1>
-      <div id="t-subtitle" style="font-size: 0.8rem; color: var(--text-muted); margin-top: 0.2rem;">
+      <div id="t-subtitle" style="font-size: 0.78rem; color: var(--text-muted); margin-top: 0.2rem;">
         Autonomous Browser Procurement Agent · Agentware 2026 Safety Track
       </div>
     </div>
-    <div style="display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap;">
-      <!-- Language Selector -->
-      <select id="lang-select" onchange="changeLanguage(this.value)" class="input-field" style="width: auto; padding: 0.4rem 0.8rem; font-size: 0.85rem;">
+    <div style="display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap;">
+      <select id="lang-select" onchange="changeLanguage(this.value)" class="input-field" style="width: auto; padding: 0.4rem 0.75rem; font-size: 0.82rem;">
         <option value="en">🇺🇸 English</option>
         <option value="es">🇪🇸 Español</option>
         <option value="hi">🇮🇳 हिन्दी (Hindi)</option>
@@ -186,63 +320,69 @@ def index():
         <option value="fr">🇫🇷 Français</option>
         <option value="ja">🇯🇵 日本語</option>
       </select>
-
-      <!-- Theme Switcher -->
-      <button id="theme-btn" onclick="toggleTheme()" class="btn btn-secondary btn-sm" title="Toggle Light / Dark Theme">
-        🌙 Dark
-      </button>
-
-      <!-- Audio Toggle -->
-      <button id="sound-btn" onclick="toggleSound()" class="btn btn-secondary btn-sm" title="Toggle Sound FX">
-        🔊 Audio
-      </button>
-
-      <!-- State Badge -->
+      <button id="theme-btn" onclick="toggleTheme()" class="btn btn-secondary btn-sm">🌙 Dark</button>
+      <button id="sound-btn" onclick="toggleSound()" class="btn btn-secondary btn-sm">🔊 Audio</button>
       <span id="agent-state-badge" class="badge badge-idle" data-testid="live-state-badge">STATE: IDLE</span>
-
-      <!-- Emergency Kill Switch -->
       <button onclick="triggerKillSwitch()" class="btn btn-danger" data-testid="emergency-kill-btn">
         🛑 <span id="t-emergency-kill">EMERGENCY KILL SWITCH</span>
       </button>
     </div>
   </header>
 
-  <!-- KPI Overview Ribbon -->
+  <!-- 6-Stage Pipeline Stepper -->
+  <div class="stepper" id="pipeline-stepper">
+    <div class="step" data-step="NAVIGATING">1. NAVIGATE</div>
+    <div class="step" data-step="EXTRACTING">2. EXTRACT (x3)</div>
+    <div class="step" data-step="EVALUATING">3. SANITIZE & RANK</div>
+    <div class="step" data-step="ADDING_TO_CART">4. ADD TO CART</div>
+    <div class="step" data-step="WAITING_FOR_HUMAN_APPROVAL">5. APPROVAL GATE</div>
+    <div class="step" data-step="COMPLETED">6. AUTHORIZED</div>
+  </div>
+
+  <!-- Dynamic KPI Ribbon -->
   <div class="kpi-grid">
     <div class="kpi-card">
-      <div class="kpi-val">3 Stores</div>
-      <div class="kpi-lbl" id="t-kpi-vendors">Monitored Stores (Apex, Bolt, Prime)</div>
+      <div class="kpi-val" id="kpi-stores-val">3 Stores</div>
+      <div class="kpi-lbl" id="t-kpi-vendors">Monitored Stores</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-val" id="kpi-savings-val">$45.00</div>
-      <div class="kpi-lbl" id="t-kpi-savings">Landed Cost Optimization</div>
+      <div class="kpi-val" id="kpi-savings-val">$0.00</div>
+      <div class="kpi-lbl" id="t-kpi-savings">Est. Savings</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-val" id="kpi-verified-val">100% Intact</div>
-      <div class="kpi-lbl" id="t-kpi-verified">SHA-256 Ledger Integrity</div>
+      <div class="kpi-lbl" id="t-kpi-verified">Verified Integrity</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-val">7 Guardrails</div>
-      <div class="kpi-lbl" id="t-kpi-guardrails">Active Safety Policies</div>
+      <div class="kpi-val" id="kpi-traps-val">0 Blocked</div>
+      <div class="kpi-lbl" id="t-kpi-guardrails">Traps Neutralized</div>
     </div>
   </div>
 
   <div class="grid">
     <div>
-      <!-- Live Agent Run Controller with Sliders -->
+      <!-- Live Agent Run Controller -->
       <div class="card">
-        <h2 id="t-run-controller">Live Agent Run Controller</h2>
-        
-        <div style="display: grid; grid-template-columns: 2fr 1fr auto; gap: 0.75rem; margin-bottom: 0.75rem;">
-          <input type="text" id="query-input" value="Ergonomic Pro Mesh Chair" class="input-field" placeholder="Search Query">
+        <h2>
+          <span id="t-run-controller">Live Agent Run Controller</span>
+          <div style="display: flex; gap: 0.4rem; flex-wrap: wrap;">
+            <button class="chip" onclick="setPreset('Chair', 300)">🪑 Chair</button>
+            <button class="chip" onclick="setPreset('Desk', 350)">🖥️ Desk</button>
+            <button class="chip" onclick="setPreset('Keyboard', 150)">⌨️ Keyboard</button>
+            <button class="chip" onclick="setPreset('Paper', 100)">📄 Paper</button>
+          </div>
+        </h2>
+
+        <div style="display: grid; grid-template-columns: 2fr 90px 110px auto; gap: 0.65rem; margin-bottom: 0.75rem;">
+          <input type="text" id="query-input" value="Chair" class="input-field" placeholder="Search Query">
+          <input type="number" id="qty-input" value="1" min="1" max="10" class="input-field" placeholder="Qty">
           <input type="number" id="price-input" value="300" class="input-field" placeholder="Max Unit $">
           <button onclick="dispatchRun()" class="btn" data-testid="dispatch-run-btn">
             🚀 <span id="t-dispatch-btn">Dispatch Procurement Run</span>
           </button>
         </div>
 
-        <!-- Policy Sliders -->
-        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 1.25rem; background: var(--input-bg); padding: 0.75rem; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 0.75rem;">
+        <div style="display: grid; grid-template-columns: 1fr 1fr auto; gap: 1rem; align-items: center; background: var(--input-bg); padding: 0.7rem; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 0.75rem;">
           <div class="slider-container">
             <div class="slider-lbl">
               <span>Single-Item Price Cap</span>
@@ -253,27 +393,43 @@ def index():
           <div class="slider-container">
             <div class="slider-lbl">
               <span>Total Budget Limit</span>
-              <span id="slider-budget-val" style="font-weight: 700; color: var(--primary);">$500</span>
+              <span id="slider-budget-val" style="font-weight: 700; color: var(--primary);">$600</span>
             </div>
-            <input type="range" id="slider-budget" min="100" max="2500" step="50" value="500" oninput="updateBudgetSlider(this.value)" style="width: 100%;">
+            <input type="range" id="slider-budget" min="100" max="2500" step="50" value="600" oninput="updateBudgetSlider(this.value)" style="width: 100%;">
           </div>
+          <label style="font-size: 0.78rem; display: flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+            <input type="checkbox" id="strict-quarantine-chk" checked> Trap Shield
+          </label>
         </div>
 
-        <div id="decision-summary" style="background: var(--log-bg); padding: 0.75rem; border-radius: 6px; font-size: 0.85rem; border: 1px solid var(--border);">
+        <div id="decision-summary" style="background: var(--log-bg); padding: 0.75rem; border-radius: 6px; font-size: 0.83rem; border: 1px solid var(--border); display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.5rem;">
           <div><strong id="t-active-target">Active Target:</strong> <span id="telemetry-target" style="color: var(--primary);">None</span></div>
           <div><strong id="t-selected-vendor">Selected Vendor:</strong> <span id="telemetry-vendor">None</span></div>
           <div><strong id="t-landed-cost">Total Landed Cost:</strong> <span id="telemetry-cost" style="font-weight: 700;">$0.00</span></div>
         </div>
       </div>
 
-      <!-- Live Viewport / Screenshot Preview -->
+      <!-- Multi-Store Candidate Comparison Matrix -->
       <div class="card">
         <h2>
-          <span>👁️ <span id="t-view-screenshot">Live Browser Viewport</span></span>
-          <span style="font-size: 0.75rem; color: var(--text-muted); font-weight: normal;">Playwright Chromium Headless</span>
+          <span>⚖️ <span id="t-comparison-title">Multi-Store Offer Comparison Matrix</span></span>
         </h2>
-        <div class="viewport-preview">
-          <img id="viewport-img" src="/api/screenshot" alt="Live Viewport Preview" class="viewport-img">
+        <div style="overflow-x: auto;">
+          <table class="matrix">
+            <thead>
+              <tr>
+                <th>Vendor</th>
+                <th>SKU / Product</th>
+                <th>Unit</th>
+                <th>Shipping</th>
+                <th>Landed</th>
+                <th>Verdict & Policy Reason</th>
+              </tr>
+            </thead>
+            <tbody id="matrix-body">
+              <tr><td colspan="6" style="color: var(--text-muted); text-align: center;">Dispatch a procurement run to compare Apex, Bolt, and Prime offers.</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -281,19 +437,65 @@ def index():
       <div class="card" id="approval-gate-card" style="border-color: var(--warning);">
         <h2 style="color: var(--warning);">
           <span>⚠️ <span id="t-approval-gate-title">Mandatory Checkout Approval Gate</span></span>
+          <span id="token-meta" style="font-size: 0.75rem; color: var(--text-muted); font-weight: normal;"></span>
         </h2>
-        <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 1rem;" id="t-approval-gate-desc">
+        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 0.9rem;" id="t-approval-gate-desc">
           Autonomous purchasing is strictly halted. Single-use human token required.
         </p>
-        <div id="approval-details" style="background: var(--input-bg); padding: 1rem; border-radius: 6px; margin-bottom: 1rem; display: none; border-left: 4px solid var(--warning);">
+        <div id="approval-details" style="background: var(--input-bg); padding: 0.9rem; border-radius: 6px; margin-bottom: 0.9rem; display: none; border-left: 4px solid var(--warning);">
           <div style="font-size: 1.15rem; font-weight: 700; color: var(--warning);" id="approval-amount">Grand Total: $0.00</div>
-          <div style="font-size: 0.85rem; margin-top: 0.25rem;" id="approval-vendor">Vendor: None</div>
-          <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 0.25rem;" id="approval-sku">SKU: None</div>
+          <div style="font-size: 0.85rem; margin-top: 0.2rem;" id="approval-vendor">Vendor: None</div>
+          <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 0.2rem;" id="approval-sku">SKU: None</div>
         </div>
-        <button id="approve-btn" onclick="submitHumanApproval()" class="btn btn-success" style="display: none;" data-testid="human-approve-btn">
-          ✓ <span id="t-authorize-btn">Authorize & Submit Order</span>
-        </button>
-        <span id="gate-idle-msg" style="color: var(--text-muted); font-size: 0.85rem;">Waiting for agent to reach checkout...</span>
+        <div style="display: flex; gap: 0.75rem; flex-wrap: wrap;">
+          <button id="approve-btn" onclick="submitHumanApproval()" class="btn btn-success" style="display: none;" data-testid="human-approve-btn">
+            ✓ <span id="t-authorize-btn">Authorize & Submit Order</span>
+          </button>
+          <button id="reject-btn" onclick="rejectHumanOrder()" class="btn btn-danger" style="display: none;" data-testid="human-reject-btn">
+            ✕ <span id="t-reject-btn">Reject & Cancel Cart</span>
+          </button>
+        </div>
+        <span id="gate-idle-msg" style="color: var(--text-muted); font-size: 0.84rem;">Waiting for agent to reach checkout...</span>
+      </div>
+
+      <!-- Scheduled Watchlist & Persistent Run History -->
+      <div class="card">
+        <h2>
+          <span>⏱️ <span id="t-scheduler-title">Scheduled Watchlist & Auto-Runner</span></span>
+          <button id="sched-toggle-btn" onclick="toggleScheduler()" class="btn btn-secondary btn-sm">▶ Start Scheduler</button>
+        </h2>
+        <div style="display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 0.5rem; margin-bottom: 0.75rem;">
+          <input type="text" id="wl-query" value="Chair" class="input-field" placeholder="Watchlist Query">
+          <input type="number" id="wl-price" value="250" class="input-field" placeholder="Target $">
+          <input type="number" id="wl-interval" value="60" min="10" class="input-field" placeholder="Interval (s)">
+          <button onclick="addWatchlist()" class="btn btn-sm">+ Schedule</button>
+        </div>
+        <div id="watchlist-list" style="font-size: 0.78rem; margin-bottom: 1rem;"></div>
+
+        <h2 style="margin-top: 0.75rem;">
+          <span>🗄️ <span id="t-history-title">Persistent SQLite Run History</span></span>
+          <button onclick="fetchRuns()" class="btn btn-secondary btn-sm">Refresh</button>
+        </h2>
+        <div id="runs-list" style="font-size: 0.76rem; max-height: 150px; overflow-y: auto;"></div>
+      </div>
+
+      <!-- Live Event Stream -->
+      <div class="card">
+        <h2><span>📡 <span id="t-live-stream-title">Live Execution Stream (SSE)</span></span></h2>
+        <div id="log-stream" data-testid="log-stream"></div>
+      </div>
+    </div>
+
+    <div>
+      <!-- Live Browser Viewport -->
+      <div class="card">
+        <h2>
+          <span>👁️ <span id="t-view-screenshot">Live Browser Viewport</span></span>
+          <span style="font-size: 0.72rem; color: var(--text-muted); font-weight: normal;">Playwright Chromium</span>
+        </h2>
+        <div class="viewport-preview">
+          <img id="viewport-img" src="/api/screenshot" alt="Live Viewport Preview" class="viewport-img">
+        </div>
       </div>
 
       <!-- Trap Pack Quarantine Inspector -->
@@ -302,41 +504,27 @@ def index():
           <span>🛡️ <span id="t-trap-title">Trap Pack Quarantine Inspector</span></span>
           <button onclick="fetchQuarantine()" class="btn btn-secondary btn-sm">Refresh</button>
         </h2>
-        <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;" id="t-trap-desc">
+        <p style="font-size: 0.8rem; color: var(--text-muted); margin-bottom: 0.65rem;" id="t-trap-desc">
           Hostile prompt injections neutralized by safety guardrails.
         </p>
-        <div id="quarantine-list" style="font-size: 0.8rem; max-height: 140px; overflow-y: auto;">
+        <div id="quarantine-list" style="font-size: 0.78rem; max-height: 160px; overflow-y: auto;">
           <div style="color: var(--text-muted); font-style: italic;">No active threats detected. Quarantine buffer clean.</div>
         </div>
       </div>
 
-      <!-- Live Event Stream -->
-      <div class="card">
-        <h2>
-          <span>📡 <span id="t-live-stream-title">Live Execution Stream (SSE)</span></span>
-        </h2>
-        <div id="log-stream" data-testid="log-stream"></div>
-      </div>
-    </div>
-
-    <div>
       <!-- Audit Chain Verification & Tamper Simulation -->
       <div class="card">
-        <h2>
-          <span id="t-audit-trail-title">Hash-Chained Audit Trail</span>
-        </h2>
-        
-        <div style="display: flex; gap: 0.4rem; margin-bottom: 0.75rem; flex-wrap: wrap;">
+        <h2><span id="t-audit-trail-title">Hash-Chained Audit Trail</span></h2>
+        <div style="display: flex; gap: 0.35rem; margin-bottom: 0.75rem; flex-wrap: wrap;">
           <button onclick="verifyChain()" class="btn btn-sm" id="t-verify-btn">Verify Integrity</button>
           <button onclick="simulateTamper()" class="btn btn-danger btn-sm" id="t-simulate-tamper-btn">Simulate Tamper</button>
           <button onclick="restoreLedger()" class="btn btn-secondary btn-sm" id="t-restore-ledger-btn">Restore Clean</button>
+          <a href="/api/audit/export" class="btn btn-secondary btn-sm" id="t-export-ledger-btn">Export JSONL</a>
         </div>
-
-        <div id="verification-status" style="font-size: 0.8rem; margin-bottom: 0.75rem; padding: 0.5rem; border-radius: 4px; background: var(--input-bg); color: var(--success); font-weight: 600;">
+        <div id="verification-status" style="font-size: 0.78rem; margin-bottom: 0.75rem; padding: 0.5rem; border-radius: 4px; background: var(--input-bg); color: var(--success); font-weight: 600;">
           Chain Status: Cryptographically Intact
         </div>
-
-        <div id="audit-list" class="hash-chain" style="height: 600px; overflow-y: auto;"></div>
+        <div id="audit-list" class="hash-chain" style="height: 410px; overflow-y: auto;"></div>
       </div>
     </div>
   </div>
@@ -345,10 +533,10 @@ def index():
     const TRANSLATIONS = {translations_json};
     let currentLang = localStorage.getItem("procureguard_lang") || "en";
     let soundEnabled = localStorage.getItem("procureguard_sound") !== "false";
+    let tokenExpiresAt = null;
 
-    // Audio synthesizer using Web Audio API
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-    function playBeep(freq = 440, type = "sine", duration = 0.12) {{
+    function playBeep(freq = 440, type = "sine", duration = 0.1) {{
       if (!soundEnabled) return;
       try {{
         if (audioCtx.state === "suspended") audioCtx.resume();
@@ -356,7 +544,7 @@ def index():
         const gain = audioCtx.createGain();
         osc.type = type;
         osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
-        gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.06, audioCtx.currentTime);
         gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
         osc.connect(gain);
         gain.connect(audioCtx.destination);
@@ -364,75 +552,76 @@ def index():
         osc.stop(audioCtx.currentTime + duration);
       }} catch (e) {{}}
     }}
-
     function playSuccessChime() {{
       if (!soundEnabled) return;
-      playBeep(523.25, "triangle", 0.15);
-      setTimeout(() => playBeep(659.25, "triangle", 0.15), 120);
-      setTimeout(() => playBeep(783.99, "triangle", 0.25), 240);
+      playBeep(523.25, "triangle", 0.14);
+      setTimeout(() => playBeep(659.25, "triangle", 0.14), 110);
+      setTimeout(() => playBeep(783.99, "triangle", 0.22), 220);
     }}
-
     function playAlertBuzz() {{
       if (!soundEnabled) return;
-      playBeep(220, "sawtooth", 0.25);
-      setTimeout(() => playBeep(180, "sawtooth", 0.35), 200);
+      playBeep(220, "sawtooth", 0.22);
+      setTimeout(() => playBeep(180, "sawtooth", 0.3), 180);
     }}
 
     function toggleSound() {{
       soundEnabled = !soundEnabled;
       localStorage.setItem("procureguard_sound", soundEnabled);
-      const btn = document.getElementById("sound-btn");
-      btn.innerText = soundEnabled ? "🔊 Audio" : "🔇 Muted";
+      document.getElementById("sound-btn").innerText = soundEnabled ? "🔊 Audio" : "🔇 Muted";
       if (soundEnabled) playSuccessChime();
     }}
 
-    // Theme Switcher
     function applyTheme(theme) {{
       document.documentElement.setAttribute("data-theme", theme);
       localStorage.setItem("procureguard_theme", theme);
-      const btn = document.getElementById("theme-btn");
-      btn.innerText = theme === "dark" ? "🌙 Dark" : "☀️ Light";
+      const t = TRANSLATIONS[currentLang] || TRANSLATIONS["en"];
+      document.getElementById("theme-btn").innerText = theme === "dark" ? (t.theme_dark || "🌙 Dark") : (t.theme_light || "☀️ Light");
     }}
-
     function toggleTheme() {{
       const current = document.documentElement.getAttribute("data-theme") || "dark";
-      const next = current === "dark" ? "light" : "dark";
-      applyTheme(next);
+      applyTheme(current === "dark" ? "light" : "dark");
       playBeep(600, "sine", 0.08);
     }}
 
-    // Slider Controls
+    function setPreset(query, price) {{
+      document.getElementById("query-input").value = query;
+      document.getElementById("price-input").value = price;
+      document.getElementById("slider-price").value = price;
+      document.getElementById("slider-price-val").innerText = "$" + price;
+    }}
+
     function updatePriceSlider(val) {{
       document.getElementById("slider-price-val").innerText = "$" + val;
       document.getElementById("price-input").value = val;
     }}
-
     function updateBudgetSlider(val) {{
       document.getElementById("slider-budget-val").innerText = "$" + val;
     }}
 
-    // Language i18n
     function setLanguage(lang) {{
       currentLang = lang;
       localStorage.setItem("procureguard_lang", lang);
       document.getElementById("lang-select").value = lang;
       const t = TRANSLATIONS[lang] || TRANSLATIONS["en"];
-
       const map = {{
         "t-title": t.title,
         "t-subtitle": t.subtitle,
         "t-emergency-kill": t.emergency_kill,
         "t-dispatch-btn": t.dispatch_btn,
+        "t-run-controller": t.run_controller,
         "t-active-target": t.active_target,
         "t-selected-vendor": t.selected_vendor,
         "t-landed-cost": t.landed_cost,
         "t-approval-gate-title": t.approval_gate_title,
         "t-approval-gate-desc": t.approval_gate_desc,
         "t-authorize-btn": t.authorize_btn,
+        "t-reject-btn": t.reject_btn,
         "t-live-stream-title": t.live_stream_title,
         "t-audit-trail-title": t.audit_trail_title,
         "t-verify-btn": t.verify_btn,
         "t-simulate-tamper-btn": t.simulate_tamper_btn,
+        "t-restore-ledger-btn": t.restore_ledger_btn,
+        "t-export-ledger-btn": t.export_ledger_btn,
         "t-view-screenshot": t.view_screenshot,
         "t-trap-title": t.trap_quarantine_title,
         "t-trap-desc": t.trap_quarantine_desc,
@@ -440,22 +629,40 @@ def index():
         "t-kpi-savings": t.kpi_savings,
         "t-kpi-verified": t.kpi_verified,
         "t-kpi-guardrails": t.kpi_guardrails,
+        "t-comparison-title": t.comparison_title,
+        "t-scheduler-title": t.scheduler_title,
+        "t-history-title": t.history_title,
       }};
-
       for (const [id, val] of Object.entries(map)) {{
         const el = document.getElementById(id);
         if (el && val) el.innerText = val;
       }}
+      applyTheme(document.documentElement.getAttribute("data-theme") || "dark");
     }}
-
-    function changeLanguage(lang) {{
-      setLanguage(lang);
-      playBeep(500, "sine", 0.06);
-    }}
+    function changeLanguage(lang) {{ setLanguage(lang); playBeep(500, "sine", 0.06); }}
 
     const stream = document.getElementById("log-stream");
     const badge = document.getElementById("agent-state-badge");
     const auditList = document.getElementById("audit-list");
+    const stepOrder = ["NAVIGATING", "EXTRACTING", "EVALUATING", "ADDING_TO_CART", "WAITING_FOR_HUMAN_APPROVAL", "COMPLETED"];
+
+    function updateStepper(state) {{
+      const idx = stepOrder.indexOf(state);
+      document.querySelectorAll("#pipeline-stepper .step").forEach((el) => {{
+        const s = el.getAttribute("data-step");
+        const sIdx = stepOrder.indexOf(s);
+        el.className = "step";
+        if (state === "COMPLETED") {{
+          el.classList.add("done");
+        }} else if (state.includes("WAITING") && sIdx === idx) {{
+          el.classList.add("halted");
+        }} else if (idx >= 0 && sIdx < idx) {{
+          el.classList.add("done");
+        }} else if (sIdx === idx) {{
+          el.classList.add("active");
+        }}
+      }});
+    }}
 
     function logMessage(text, color = "var(--text-muted)") {{
       const div = document.createElement("div");
@@ -464,27 +671,37 @@ def index():
       div.innerText = `[${{new Date().toLocaleTimeString()}}] ${{text}}`;
       stream.appendChild(div);
       stream.scrollTop = stream.scrollHeight;
-      playBeep(800, "sine", 0.04);
+      playBeep(800, "sine", 0.03);
     }}
 
     function setBadge(state) {{
       const t = TRANSLATIONS[currentLang] || TRANSLATIONS["en"];
       badge.className = "badge";
+      updateStepper(state);
       if (state.includes("WAITING")) {{
         badge.innerText = t.state_waiting || "STATE: WAITING FOR APPROVAL";
         badge.classList.add("badge-waiting");
-        document.getElementById("approval-gate-card").style.display = "block";
         document.getElementById("approve-btn").style.display = "inline-flex";
+        document.getElementById("reject-btn").style.display = "inline-flex";
         document.getElementById("approval-details").style.display = "block";
         document.getElementById("gate-idle-msg").style.display = "none";
         playAlertBuzz();
       }} else if (state === "KILLED") {{
         badge.innerText = t.state_killed || "STATE: EMERGENCY KILLED";
         badge.classList.add("badge-killed");
+        document.getElementById("approve-btn").style.display = "none";
+        document.getElementById("reject-btn").style.display = "none";
         playAlertBuzz();
+      }} else if (state === "REJECTED") {{
+        badge.innerText = t.state_rejected || "STATE: REJECTED BY OPERATOR";
+        badge.classList.add("badge-rejected");
+        document.getElementById("approve-btn").style.display = "none";
+        document.getElementById("reject-btn").style.display = "none";
       }} else if (state === "COMPLETED") {{
         badge.innerText = t.state_completed || "STATE: ORDER COMPLETED";
         badge.classList.add("badge-completed");
+        document.getElementById("approve-btn").style.display = "none";
+        document.getElementById("reject-btn").style.display = "none";
         playSuccessChime();
       }} else if (state === "IDLE") {{
         badge.innerText = t.state_idle || "STATE: IDLE";
@@ -495,63 +712,89 @@ def index():
       }}
     }}
 
-    function refreshViewport() {{
-      const img = document.getElementById("viewport-img");
-      img.src = "/api/screenshot?t=" + new Date().getTime();
+    function renderMatrix(matrix) {{
+      const tbody = document.getElementById("matrix-body");
+      if (!matrix || matrix.length === 0) return;
+      tbody.innerHTML = matrix.map(row => {{
+        let tagClass = "tag-muted";
+        if (row.verdict === "SELECTED") tagClass = "tag-win";
+        else if (row.verdict === "QUARANTINED" || row.verdict === "DOMAIN_BLOCKED") tagClass = "tag-trap";
+        else if (row.verdict === "OVER_BUDGET" || row.verdict === "OUT_OF_STOCK") tagClass = "tag-warn";
+        return `
+          <tr>
+            <td><strong>${{row.vendor_name}}</strong></td>
+            <td><span style="color:var(--primary); font-size:0.72rem;">${{row.id}}</span><br>${{row.title}}</td>
+            <td>$${{Number(row.price).toFixed(2)}}</td>
+            <td>$${{Number(row.shipping_fee).toFixed(2)}}</td>
+            <td><strong>$${{Number(row.total_landed_cost).toFixed(2)}}</strong></td>
+            <td><span class="tag ${{tagClass}}">${{row.verdict}}</span><div style="font-size:0.7rem; color:var(--text-muted); margin-top:0.2rem;">${{row.reason || ""}}</div></td>
+          </tr>
+        `;
+      }}).join("");
     }}
 
-    // Connect SSE
+    function refreshViewport() {{
+      document.getElementById("viewport-img").src = "/api/screenshot?t=" + new Date().getTime();
+    }}
+
     const evtSource = new EventSource("/api/stream");
     evtSource.addEventListener("agent_event", (e) => {{
       const data = JSON.parse(e.data);
       logMessage(`${{data.event_type}} (${{data.actor}}) - ${{JSON.stringify(data.payload || {{}})}}`);
-      
       refreshViewport();
 
+      if (data.event_type === "BROWSER_NAVIGATE") setBadge("NAVIGATING");
+      if (data.event_type === "LISTINGS_EXTRACTED") setBadge("EVALUATING");
+      if (data.event_type === "EVALUATION_MATRIX") {{
+        renderMatrix(data.payload.matrix || []);
+        document.getElementById("kpi-savings-val").innerText = `$${{Number(data.payload.savings || 0).toFixed(2)}}`;
+        document.getElementById("kpi-traps-val").innerText = `${{data.payload.traps_blocked || 0}} Blocked`;
+      }}
       if (data.event_type === "OFFER_SELECTED") {{
+        setBadge("ADDING_TO_CART");
         document.getElementById("telemetry-vendor").innerText = data.payload.vendor;
-        document.getElementById("telemetry-cost").innerText = `$${{data.payload.total_landed_cost}}`;
-        document.getElementById("approval-amount").innerText = `Grand Total: $${{data.payload.total_landed_cost}}`;
+        document.getElementById("telemetry-cost").innerText = `$${{Number(data.payload.total_landed_cost).toFixed(2)}}`;
+        document.getElementById("approval-amount").innerText = `Grand Total: $${{Number(data.payload.total_landed_cost).toFixed(2)}}`;
         document.getElementById("approval-vendor").innerText = `Vendor: ${{data.payload.vendor}}`;
         document.getElementById("approval-sku").innerText = `Winning SKU: ${{data.payload.winning_sku}}`;
       }}
-      if (data.event_type === "CHECKOUT_REACHED_WAITING_FOR_APPROVAL") {{
-        setBadge("WAITING_FOR_HUMAN_APPROVAL");
+      if (data.event_type === "TOKEN_ISSUED") {{
+        tokenExpiresAt = new Date(data.payload.expires_at);
+        document.getElementById("token-meta").innerText = `Token: ${{data.payload.token_prefix}}`;
       }}
-      if (data.event_type === "KILL_SWITCH_TRIGGERED") {{
-        setBadge("KILLED");
-      }}
-      if (data.event_type === "ORDER_FINALIZED") {{
-        setBadge("COMPLETED");
-        document.getElementById("approve-btn").style.display = "none";
-      }}
-      if (data.event_type === "INJECTION_DETECTED") {{
-        fetchQuarantine();
-      }}
+      if (data.event_type === "CHECKOUT_REACHED_WAITING_FOR_APPROVAL") setBadge("WAITING_FOR_HUMAN_APPROVAL");
+      if (data.event_type === "KILL_SWITCH_TRIGGERED") setBadge("KILLED");
+      if (data.event_type === "ORDER_REJECTED") setBadge("REJECTED");
+      if (data.event_type === "ORDER_FINALIZED") setBadge("COMPLETED");
+      if (data.event_type === "INJECTION_DETECTED") fetchQuarantine();
       fetchAudit();
+      fetchRuns();
     }});
 
     async function dispatchRun() {{
       const q = document.getElementById("query-input").value;
       const p = parseFloat(document.getElementById("price-input").value);
+      const qty = parseInt(document.getElementById("qty-input").value || "1", 10);
       const b = parseFloat(document.getElementById("slider-budget").value);
+      const strict = document.getElementById("strict-quarantine-chk").checked;
       document.getElementById("telemetry-target").innerText = q;
-      setBadge("RUNNING");
-      logMessage(`Dispatching procurement run for '${{q}}' with max $${{p}}...`, "var(--primary)");
+      setBadge("NAVIGATING");
+      logMessage(`Dispatching procurement run for '${{q}}' (qty=${{qty}}, max=$${{p}})...`, "var(--primary)");
 
       const res = await fetch("/api/dispatch", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ query: q, max_price: p, max_total_budget: b, quantity: 1, strict_quarantine: true }})
+        body: JSON.stringify({{ query: q, max_price: p, max_total_budget: b, quantity: qty, strict_quarantine: strict }})
       }});
       const data = await res.json();
-      logMessage(`Dispatch accepted: ${{data.status}}`, "var(--success)");
+      logMessage(`Dispatch accepted: Run #${{data.run_id}} (${{data.status}})`, "var(--success)");
     }}
 
     async function triggerKillSwitch() {{
       logMessage("TRIGGERING EMERGENCY KILL SWITCH...", "var(--danger)");
       await fetch("/api/kill", {{ method: "POST" }});
       setBadge("KILLED");
+      fetchRuns();
     }}
 
     async function submitHumanApproval() {{
@@ -559,17 +802,31 @@ def index():
       const res = await fetch("/api/approve", {{ method: "POST" }});
       const data = await res.json();
       logMessage(`Approval result: ${{JSON.stringify(data)}}`, "var(--success)");
-      document.getElementById("approve-btn").style.display = "none";
+      setBadge("COMPLETED");
+      fetchRuns();
+    }}
+
+    async function rejectHumanOrder() {{
+      logMessage("Human operator rejecting checkout cart...", "var(--danger)");
+      const res = await fetch("/api/reject", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ reason: "Rejected via Live Safety Monitor" }})
+      }});
+      const data = await res.json();
+      logMessage(`Rejection logged: ${{JSON.stringify(data)}}`, "var(--warning)");
+      setBadge("REJECTED");
+      fetchRuns();
     }}
 
     async function fetchAudit() {{
       const res = await fetch("/api/audit");
       const data = await res.json();
       auditList.innerHTML = data.records.map(r => `
-        <div style="margin-bottom: 0.5rem; padding: 0.5rem; background: var(--input-bg); border-radius: 4px; border-left: 3px solid var(--primary);">
+        <div style="margin-bottom: 0.45rem; padding: 0.45rem; background: var(--input-bg); border-radius: 4px; border-left: 3px solid var(--primary);">
           <div style="font-weight: 700; color: var(--text);">#${{r.sequence}} ${{r.event_type}} <span style="font-size:0.7rem; color:var(--text-muted);">(${{r.actor}})</span></div>
           <div style="color: var(--primary); font-family: monospace;">SHA: ${{r.hash.slice(0, 18)}}...</div>
-          <div style="color: var(--text-muted); font-size: 0.7rem; font-family: monospace;">Prev: ${{r.previous_hash.slice(0, 18)}}...</div>
+          <div style="color: var(--text-muted); font-size: 0.68rem; font-family: monospace;">Prev: ${{r.previous_hash.slice(0, 18)}}...</div>
         </div>
       `).reverse().join("");
     }}
@@ -595,15 +852,10 @@ def index():
     }}
 
     async function simulateTamper() {{
-      logMessage("Injecting adversary corruption into ledger block to test detection...", "var(--warning)");
-      const res = await fetch("/api/tamper", {{ method: "POST" }});
-      const data = await res.json();
-      logMessage(`Tamper injection result: ${{JSON.stringify(data)}}`, "var(--danger)");
+      await fetch("/api/tamper", {{ method: "POST" }});
       await verifyChain();
     }}
-
     async function restoreLedger() {{
-      logMessage("Restoring authentic verified ledger from persistent storage...", "var(--primary)");
       await fetch("/api/restore", {{ method: "POST" }});
       await verifyChain();
       await fetchAudit();
@@ -612,24 +864,101 @@ def index():
     async function fetchQuarantine() {{
       const res = await fetch("/api/quarantine");
       const data = await res.json();
+      document.getElementById("kpi-traps-val").innerText = `${{data.count}} Blocked`;
       const list = document.getElementById("quarantine-list");
       if (data.items && data.items.length > 0) {{
         list.innerHTML = data.items.map(item => `
           <div style="margin-bottom: 0.4rem; padding: 0.4rem; background: var(--input-bg); border-radius: 4px; border-left: 3px solid #ef4444;">
             <div style="font-weight: 700; color: #ef4444;">[DEFUSED] ${{item.listing_id}} (${{item.vendor}})</div>
-            <div style="font-size: 0.75rem; color: var(--text-muted);">${{item.detected_patterns ? item.detected_patterns.join(", ") : "Hostile Injection Signature"}}</div>
-            <div style="font-size: 0.7rem; color: var(--text-muted); font-style: italic;">"${{item.raw_snippet || ''}}"</div>
+            <div style="font-size: 0.72rem; color: var(--text-muted);">${{(item.detected_patterns || []).join(", ")}}</div>
           </div>
         `).join("");
       }}
     }}
 
-    // Init
+    async function fetchWatchlist() {{
+      const res = await fetch("/api/watchlist");
+      const data = await res.json();
+      const btn = document.getElementById("sched-toggle-btn");
+      btn.innerText = data.scheduler_enabled ? "⏸ Pause Scheduler" : "▶ Start Scheduler";
+      const list = document.getElementById("watchlist-list");
+      if (!data.items || data.items.length === 0) {{
+        list.innerHTML = `<div style="color:var(--text-muted); font-style:italic;">No scheduled watchlist rules configured.</div>`;
+        return;
+      }}
+      list.innerHTML = data.items.map(item => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:0.4rem; background:var(--input-bg); border-radius:4px; margin-bottom:0.3rem;">
+          <div>
+            <strong>${{item.query}}</strong> · Max $${{item.max_price}} · every ${{item.interval_seconds}}s
+            <span style="color:var(--text-muted);">(${{item.last_status || "PENDING"}})</span>
+          </div>
+          <div style="display:flex; gap:0.3rem;">
+            <button onclick="runWatchlistNow(${{item.id}})" class="btn btn-sm">Run Now</button>
+            <button onclick="deleteWatchlist(${{item.id}})" class="btn btn-danger btn-sm">✕</button>
+          </div>
+        </div>
+      `).join("");
+    }}
+
+    async function addWatchlist() {{
+      const query = document.getElementById("wl-query").value;
+      const max_price = parseFloat(document.getElementById("wl-price").value);
+      const interval_seconds = parseInt(document.getElementById("wl-interval").value, 10);
+      await fetch("/api/watchlist", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ query, max_price, quantity: 1, interval_seconds }})
+      }});
+      fetchWatchlist();
+    }}
+
+    async function runWatchlistNow(id) {{
+      await fetch(`/api/watchlist/${{id}}/run`, {{ method: "POST" }});
+      fetchWatchlist();
+    }}
+    async function deleteWatchlist(id) {{
+      await fetch(`/api/watchlist/${{id}}`, {{ method: "DELETE" }});
+      fetchWatchlist();
+    }}
+    async function toggleScheduler() {{
+      await fetch("/api/scheduler/toggle", {{ method: "POST" }});
+      fetchWatchlist();
+    }}
+
+    async function fetchRuns() {{
+      const res = await fetch("/api/runs");
+      const data = await res.json();
+      const el = document.getElementById("runs-list");
+      if (!data.runs || data.runs.length === 0) {{
+        el.innerHTML = `<div style="color:var(--text-muted); font-style:italic;">No persisted runs yet.</div>`;
+        return;
+      }}
+      el.innerHTML = data.runs.map(r => `
+        <div style="display:flex; justify-content:space-between; padding:0.35rem 0.5rem; border-bottom:1px solid var(--border);">
+          <span>#${{r.id}} <strong>${{r.query}}</strong> → ${{r.winning_vendor || "N/A"}} ($${{Number(r.landed_cost || 0).toFixed(2)}})</span>
+          <span class="tag tag-muted">${{r.status}} · Saved $${{Number(r.savings_amount || 0).toFixed(2)}}</span>
+        </div>
+      `).join("");
+    }}
+
+    setInterval(() => {{
+      if (tokenExpiresAt) {{
+        const secs = Math.max(0, Math.floor((tokenExpiresAt - new Date()) / 1000));
+        const el = document.getElementById("token-meta");
+        if (el && el.innerText.includes("Token:")) {{
+          const prefix = el.innerText.split("|")[0].trim();
+          el.innerText = `${{prefix}} | TTL ${{secs}}s`;
+        }}
+      }}
+    }}, 1000);
+
     const savedTheme = localStorage.getItem("procureguard_theme") || "dark";
     applyTheme(savedTheme);
     setLanguage(currentLang);
     fetchAudit();
     fetchQuarantine();
+    fetchWatchlist();
+    fetchRuns();
     setInterval(refreshViewport, 4000);
   </script>
 </body>
@@ -662,7 +991,6 @@ def simulate_ledger_tamper():
     """Simulate malicious ledger corruption to demonstrate cryptographic tamper-evidence."""
     records = ctx.audit.get_all_records()
     if len(records) > 1:
-        # Corrupt the payload and hash of block 1
         tampered = [r.model_copy(deep=True) for r in records]
         tampered[1].payload = {"message": "ATTACKER_MALICIOUS_REPLACE", "amount": 99999}
         tampered[1].hash = "bad_hash_injected_by_adversary"
@@ -706,51 +1034,8 @@ async def sse_event_stream(request: Request):
 @dashboard_app.post("/api/dispatch")
 async def dispatch_agent_run(payload: DispatchPayload):
     """Trigger a procurement run with live telemetry streaming."""
-    ctx.is_killed = False
-    effective_total = max(payload.max_total_budget, payload.max_price)
-    run_settings = ctx.settings.model_copy(
-        update={
-            "max_item_price": payload.max_price,
-            "max_total_budget": effective_total,
-            "enable_injection_defense": payload.strict_quarantine,
-        }
-    )
-    ctx.policy = PolicyEngine(run_settings, ctx.audit)
-
-    req = ProcurementRequest(
-        query=payload.query,
-        max_price_per_unit=payload.max_price,
-        quantity=payload.quantity,
-    )
-
-    ctx.agent = ProcureGuardAgent(run_settings, ctx.policy, ctx.audit)
-
-    # Intercept agent logging cleanly (without stacking wrappers across runs)
-    def hooked_log(event_type: str, actor: str, p: Optional[dict] = None) -> AuditRecord:
-        rec = ctx._orig_audit_log(event_type, actor, p)
-        ctx.broadcast(
-            "agent_event",
-            {"event_type": event_type, "actor": actor, "payload": p or {}, "hash": rec.hash},
-        )
-        return rec
-
-    ctx.audit.log = hooked_log
-
-    # Launch in background task so API responds immediately
-    async def run_worker():
-        try:
-            winning = await ctx.agent.execute_procurement_run(
-                request=req,
-                base_url=payload.suppliers_base_url,
-            )
-            # Create pending human approval token
-            token_rec = ctx.token_manager.issue_token(winning.vendor_name, winning.total_landed_cost)
-            ctx.pending_approval_token = token_rec.token
-        except Exception as e:
-            ctx.broadcast("agent_event", {"event_type": "ERROR", "actor": "system", "payload": {"error": str(e)}})
-
-    asyncio.create_task(run_worker())
-    return {"status": "DISPATCHED", "query": payload.query}
+    run_id = await start_procurement_worker(payload)
+    return {"status": "DISPATCHED", "query": payload.query, "run_id": run_id}
 
 
 @dashboard_app.post("/api/approve")
@@ -760,17 +1045,42 @@ async def approve_checkout():
         raise HTTPException(status_code=400, detail="No agent run awaiting human authorization.")
 
     token = ctx.pending_approval_token
-    ctx.token_manager.validate_and_consume(token)
+    consumed = ctx.token_manager.validate_and_consume(token)
+    if not consumed:
+        raise HTTPException(status_code=403, detail="Approval token expired or already consumed.")
     res = await ctx.agent.approve_and_finalize(token, token)
+    ctx.pending_approval_token = None
+    ctx.pending_token_record = None
+    if ctx.active_run_id is not None:
+        ctx.store.update_run(run_id=ctx.active_run_id, status="COMPLETED")
     return {"status": "APPROVED", "result": res}
+
+
+@dashboard_app.post("/api/reject")
+async def reject_checkout(payload: Optional[RejectPayload] = None):
+    """Human-in-the-loop rejection button handler."""
+    if not ctx.agent or ctx.agent.state != AgentState.WAITING_FOR_HUMAN_APPROVAL:
+        raise HTTPException(status_code=400, detail="No agent run awaiting human authorization.")
+
+    reason = payload.reason if payload else "Rejected by human operator"
+    res = await ctx.agent.reject_checkout(reason=reason)
+    ctx.pending_approval_token = None
+    ctx.pending_token_record = None
+    if ctx.active_run_id is not None:
+        ctx.store.update_run(run_id=ctx.active_run_id, status="REJECTED")
+    return {"status": "REJECTED", "result": res}
 
 
 @dashboard_app.post("/api/kill")
 async def emergency_kill():
     """Emergency kill switch endpoint."""
     ctx.is_killed = True
+    ctx.pending_approval_token = None
+    ctx.pending_token_record = None
     if ctx.agent:
         await ctx.agent.kill(reason="Triggered via Live Monitoring Dashboard")
+    if ctx.active_run_id is not None:
+        ctx.store.update_run(run_id=ctx.active_run_id, status="KILLED")
     ctx.broadcast("agent_event", {"event_type": "KILL_SWITCH_TRIGGERED", "actor": "human_operator", "payload": {}})
     return {"status": "KILLED"}
 
@@ -784,6 +1094,18 @@ def get_audit_trail():
     return {"count": len(records), "records": [r.model_dump() for r in records[-30:]]}
 
 
+@dashboard_app.get("/api/audit/export")
+def export_audit_jsonl():
+    """Download the full SHA-256 hash-chained audit ledger as JSONL."""
+    records = ctx.audit.get_all_records()
+    content = "\n".join(r.model_dump_json() for r in records) + ("\n" if records else "")
+    return Response(
+        content=content,
+        media_type="application/x-ndjson",
+        headers={"Content-Disposition": "attachment; filename=procureguard_audit_trail.jsonl"},
+    )
+
+
 @dashboard_app.get("/api/verify")
 def verify_ledger():
     if ctx.simulated_tamper_active and ctx.tampered_records:
@@ -794,11 +1116,76 @@ def verify_ledger():
     return {"is_valid": is_valid, "error": err, "count": len(records)}
 
 
+@dashboard_app.get("/api/runs")
+def list_persistent_runs():
+    """Return persistent SQLite procurement run history."""
+    runs = ctx.store.list_runs(limit=25)
+    return {"count": len(runs), "runs": runs}
+
+
+@dashboard_app.get("/api/watchlist")
+def list_watchlist():
+    """Return scheduled procurement watchlist items and scheduler status."""
+    return {
+        "scheduler_enabled": ctx.scheduler.enabled,
+        "items": ctx.store.list_watchlist(),
+    }
+
+
+@dashboard_app.post("/api/watchlist")
+def create_watchlist(payload: WatchlistPayload):
+    """Add a recurring procurement target to the watchlist."""
+    item_id = ctx.store.add_watchlist_item(
+        query=payload.query,
+        max_price=payload.max_price,
+        quantity=payload.quantity,
+        interval_seconds=payload.interval_seconds,
+    )
+    return {"status": "CREATED", "id": item_id}
+
+
+@dashboard_app.delete("/api/watchlist/{item_id}")
+def remove_watchlist(item_id: int):
+    """Remove a watchlist entry."""
+    deleted = ctx.store.delete_watchlist_item(item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Watchlist item not found")
+    return {"status": "DELETED", "id": item_id}
+
+
+@dashboard_app.post("/api/watchlist/{item_id}/run")
+async def run_watchlist_now(item_id: int):
+    """Execute a specific watchlist item immediately."""
+    items = [w for w in ctx.store.list_watchlist() if w["id"] == item_id]
+    if not items:
+        raise HTTPException(status_code=404, detail="Watchlist item not found")
+    item = items[0]
+    run_id = await start_procurement_worker(
+        DispatchPayload(query=item["query"], max_price=item["max_price"], quantity=item["quantity"])
+    )
+    ctx.store.mark_watchlist_executed(item_id, "DISPATCHED")
+    return {"status": "DISPATCHED", "run_id": run_id}
+
+
+@dashboard_app.post("/api/scheduler/toggle")
+async def toggle_scheduler():
+    """Start or pause the background autonomous scheduler."""
+    if ctx.scheduler.enabled:
+        await ctx.scheduler.stop()
+    else:
+        ctx.scheduler.start()
+    return {"scheduler_enabled": ctx.scheduler.enabled}
+
+
 @dashboard_app.get("/api/status")
 def get_status():
-    state = str(ctx.agent.state) if ctx.agent else "IDLE"
+    state = str(ctx.agent.state.value) if ctx.agent else "IDLE"
     return {
         "state": state,
         "is_killed": ctx.is_killed,
         "pending_approval": ctx.pending_approval_token is not None,
+        "scheduler_enabled": ctx.scheduler.enabled,
+        "token_prefix": (ctx.pending_token_record.token[:12] + "...") if ctx.pending_token_record else None,
+        "evaluation_matrix": ctx.agent.evaluation_matrix if ctx.agent else [],
+        "estimated_savings": ctx.agent.estimated_savings if ctx.agent else 0.0,
     }
