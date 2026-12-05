@@ -2,13 +2,15 @@
 
 import argparse
 import asyncio
+import socket
 import sys
+from typing import Optional
 import uvicorn
 from procureguard.audit.chain import verify_audit_log_file
 from procureguard.browser.agent import ProcureGuardAgent
 from procureguard.config.settings import load_config
 from procureguard.core.models import ProcurementRequest
-from procureguard.monitoring.dashboard import dashboard_app
+from procureguard.monitoring.dashboard import ctx as dashboard_ctx, dashboard_app
 from procureguard.policy.engine import PolicyEngine
 from procureguard.suppliers.app import app as suppliers_app
 
@@ -95,14 +97,42 @@ def schedule_agent(args):
         print("\n👋 ProcureGuard scheduler stopped.")
 
 
+def _find_available_port(preferred_port: int, host: str = "127.0.0.1", exclude: Optional[set] = None) -> int:
+    """Return preferred_port if free, otherwise scan upward for the next open port."""
+    excluded = exclude or set()
+    port = preferred_port
+    for _ in range(50):
+        if port not in excluded:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                try:
+                    s.bind((host, port))
+                    return port
+                except OSError:
+                    pass
+        port += 1
+    return preferred_port
+
+
 def serve_services(args):
     """Run the mock supplier stores and live monitoring dashboard."""
-    print(f"🚀 Starting ProcureGuard Mock Suppliers on http://localhost:{args.suppliers_port}...")
-    print(f"📊 Starting ProcureGuard Live Dashboard on http://localhost:{args.dashboard_port}...")
+    suppliers_port = _find_available_port(args.suppliers_port)
+    if suppliers_port != args.suppliers_port:
+        print(f"ℹ️ Port {args.suppliers_port} is busy, switching Mock Suppliers to port {suppliers_port}.")
+
+    dashboard_port = _find_available_port(args.dashboard_port, exclude={suppliers_port})
+    if dashboard_port != args.dashboard_port:
+        print(f"ℹ️ Port {args.dashboard_port} is busy, switching Live Dashboard to port {dashboard_port}.")
+
+    dashboard_ctx.settings = dashboard_ctx.settings.model_copy(
+        update={"mock_suppliers_port": suppliers_port, "dashboard_port": dashboard_port}
+    )
+
+    print(f"🚀 Starting ProcureGuard Mock Suppliers on http://localhost:{suppliers_port}...")
+    print(f"📊 Starting ProcureGuard Live Dashboard on http://localhost:{dashboard_port}...")
 
     async def run_both():
-        config1 = uvicorn.Config(suppliers_app, host="127.0.0.1", port=args.suppliers_port, log_level="info")
-        config2 = uvicorn.Config(dashboard_app, host="127.0.0.1", port=args.dashboard_port, log_level="info")
+        config1 = uvicorn.Config(suppliers_app, host="127.0.0.1", port=suppliers_port, log_level="info")
+        config2 = uvicorn.Config(dashboard_app, host="127.0.0.1", port=dashboard_port, log_level="info")
         server1 = uvicorn.Server(config1)
         server2 = uvicorn.Server(config2)
         t1 = asyncio.create_task(server1.serve())

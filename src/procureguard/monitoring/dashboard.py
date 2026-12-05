@@ -28,7 +28,7 @@ class DispatchPayload(BaseModel):
     max_total_budget: float = 600.0
     quantity: int = 1
     strict_quarantine: bool = True
-    suppliers_base_url: str = "http://localhost:8000"
+    suppliers_base_url: Optional[str] = None
 
 
 class WatchlistPayload(BaseModel):
@@ -131,9 +131,10 @@ async def start_procurement_worker(payload: DispatchPayload) -> int:
 
     async def run_worker():
         try:
+            target_base_url = payload.suppliers_base_url or f"http://localhost:{ctx.settings.mock_suppliers_port}"
             winning = await ctx.agent.execute_procurement_run(
                 request=req,
-                base_url=payload.suppliers_base_url,
+                base_url=target_base_url,
             )
             token_rec = ctx.token_manager.issue_token(winning.vendor_name, winning.total_landed_cost)
             ctx.pending_approval_token = token_rec.token

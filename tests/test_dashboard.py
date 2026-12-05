@@ -132,3 +132,15 @@ def test_dashboard_themes_i18n_and_interactive_endpoints(dash_client: TestClient
 
     reject_idle = dash_client.post("/api/reject", json={"reason": "No active checkout"})
     assert reject_idle.status_code == 400
+
+
+def test_cli_find_available_port_fallback():
+    import socket
+    from procureguard.cli import _find_available_port
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        busy_port = occupied.getsockname()[1]
+        fallback = _find_available_port(busy_port)
+        assert fallback != busy_port
+        assert fallback > busy_port
