@@ -53,6 +53,24 @@ class PersistenceStore:
                     last_status TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS browser_tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    mode TEXT NOT NULL,
+                    target_url TEXT NOT NULL,
+                    title TEXT,
+                    status TEXT NOT NULL,
+                    traps_blocked INTEGER DEFAULT 0,
+                    summary_json TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS page_snapshots (
+                    url TEXT PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    extracted_text TEXT NOT NULL,
+                    last_checked_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -209,3 +227,60 @@ class PersistenceStore:
         with self._connect() as conn:
             cur = conn.execute("DELETE FROM watchlist_items WHERE id = ?", (item_id,))
             return cur.rowcount > 0
+
+    def record_browser_task(
+        self,
+        mode: str,
+        target_url: str,
+        title: str,
+        status: str,
+        traps_blocked: int = 0,
+        summary: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Persist a universal browser task execution record."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO browser_tasks (mode, target_url, title, status, traps_blocked, summary_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (mode, target_url, title, status, traps_blocked, json.dumps(summary or {}), now),
+            )
+            return int(cur.lastrowid)
+
+    def list_browser_tasks(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """List recent universal browser tasks."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM browser_tasks ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            out = []
+            for row in rows:
+                d = dict(row)
+                try:
+                    d["summary"] = json.loads(d.pop("summary_json") or "{}")
+                except Exception:
+                    d["summary"] = {}
+                out.append(d)
+            return out
+
+    def get_page_snapshot(self, url: str) -> Optional[Dict[str, Any]]:
+        """Fetch prior snapshot of a monitored web page for diff comparison."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM page_snapshots WHERE url = ?", (url,)).fetchone()
+            return dict(row) if row else None
+
+    def save_page_snapshot(self, url: str, content_hash: str, extracted_text: str) -> None:
+        """Upsert latest content hash and extracted text for a watched URL."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO page_snapshots (url, content_hash, extracted_text, last_checked_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(url) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    extracted_text = excluded.extracted_text,
+                    last_checked_at = excluded.last_checked_at
+                """,
+                (url, content_hash, extracted_text, now),
+            )
