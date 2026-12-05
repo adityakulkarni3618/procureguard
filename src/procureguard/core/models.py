@@ -1,8 +1,17 @@
 """Core domain entities for the browser procurement workflow."""
 
 from enum import Enum
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, computed_field
+
+
+class BrowserTaskMode(str, Enum):
+    """Supported autonomous browser agent workflow modes."""
+    PROCUREMENT = "PROCUREMENT"
+    RESEARCH = "RESEARCH"
+    FORM_WORKFLOW = "FORM_WORKFLOW"
+    SITE_AUDIT = "SITE_AUDIT"
+    PAGE_WATCHER = "PAGE_WATCHER"
 
 
 class AgentState(str, Enum):
@@ -87,3 +96,25 @@ class CartState(BaseModel):
     @property
     def grand_total(self) -> float:
         return round(self.subtotal + self.shipping_total, 2)
+
+
+class BrowserTaskRequest(BaseModel):
+    """Request payload for universal multi-purpose browser automation tasks."""
+    mode: BrowserTaskMode
+    urls: List[str] = Field(min_length=1, description="Target URLs to browse or audit")
+    fields: Dict[str, str] = Field(default_factory=dict, description="Form field values for FORM_WORKFLOW")
+    submit_selector: Optional[str] = Field(default=None, description="Optional selector of submit button to halt before")
+    strict_quarantine: bool = Field(default=True, description="Quarantine hostile prompt injections")
+
+
+class BrowserTaskResult(BaseModel):
+    """Structured output produced by universal browser automation modes."""
+    mode: BrowserTaskMode
+    target_url: str
+    status: str
+    title: str = ""
+    summary: Dict[str, Any] = Field(default_factory=dict)
+    findings: List[Dict[str, Any]] = Field(default_factory=list)
+    traps_detected: List[str] = Field(default_factory=list)
+    markdown_report: str = ""
+    requires_human_approval: bool = False
