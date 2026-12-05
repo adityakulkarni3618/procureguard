@@ -2,16 +2,20 @@
 
 import argparse
 import asyncio
+import json
+from pathlib import Path
 import socket
 import sys
 from typing import Optional
 import uvicorn
 from procureguard.audit.chain import verify_audit_log_file
 from procureguard.browser.agent import ProcureGuardAgent
+from procureguard.browser.universal import UniversalBrowserAgent
 from procureguard.config.settings import load_config
-from procureguard.core.models import ProcurementRequest
+from procureguard.core.models import BrowserTaskMode, BrowserTaskRequest, ProcurementRequest
 from procureguard.monitoring.dashboard import ctx as dashboard_ctx, dashboard_app
 from procureguard.policy.engine import PolicyEngine
+from procureguard.storage.store import PersistenceStore
 from procureguard.suppliers.app import app as suppliers_app
 
 
@@ -161,6 +165,47 @@ def verify_audit(args):
         sys.exit(1)
 
 
+def browse_universal(args):
+    """Execute a universal autonomous browser task (research, form, audit, watch)."""
+    settings = load_config(overrides={"headless": not args.headed})
+    from procureguard.audit.chain import AuditLogger
+
+    audit = AuditLogger(settings.audit_log_path)
+    policy = PolicyEngine(settings, audit)
+    for dom in args.allow_domain or []:
+        policy.allow_domain(dom)
+
+    store = PersistenceStore(Path(settings.audit_log_path).parent / "procureguard.db")
+    agent = UniversalBrowserAgent(settings, policy, audit, store=store)
+
+    mode_map = {
+        "research": BrowserTaskMode.RESEARCH,
+        "form": BrowserTaskMode.FORM_WORKFLOW,
+        "audit": BrowserTaskMode.SITE_AUDIT,
+        "watch": BrowserTaskMode.PAGE_WATCHER,
+    }
+    mode = mode_map[args.mode]
+    fields = json.loads(args.fields) if args.fields else {}
+    req = BrowserTaskRequest(mode=mode, urls=args.url, fields=fields)
+
+    print(f"\n🌐 Starting Universal Browser Agent [{mode.value}] on {', '.join(args.url)}...")
+
+    async def _run():
+        try:
+            res = await agent.execute_task(req)
+            print(f"\n✅ Task Status: {res.status}")
+            if res.markdown_report:
+                print("\n" + res.markdown_report)
+            print(f"Summary JSON: {json.dumps(res.summary, indent=2)}")
+            if res.requires_human_approval:
+                print("\n⚠️ HALTED BEFORE SUBMIT: Human approval required to finalize form submission.")
+        finally:
+            await agent.controller.close()
+            await asyncio.sleep(0.05)
+
+    asyncio.run(_run())
+
+
 def main():
     parser = argparse.ArgumentParser(description="ProcureGuard: Autonomous Browser Procurement Agent")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -195,6 +240,15 @@ def main():
     sched_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Suppliers hub base URL")
     sched_parser.add_argument("--headed", action="store_true", help="Run headed browser")
     sched_parser.set_defaults(func=schedule_agent)
+
+    # browse command (Universal Browser Agent)
+    browse_parser = subparsers.add_parser("browse", help="Run universal browser agent (research, form, audit, watch)")
+    browse_parser.add_argument("--mode", "-m", choices=["research", "form", "audit", "watch"], required=True)
+    browse_parser.add_argument("--url", "-u", action="append", required=True, help="Target URL (can repeat for research)")
+    browse_parser.add_argument("--fields", "-f", default="", help="JSON object of form field values")
+    browse_parser.add_argument("--allow-domain", action="append", default=[], help="Authorize additional domain(s)")
+    browse_parser.add_argument("--headed", action="store_true", help="Run headed browser")
+    browse_parser.set_defaults(func=browse_universal)
 
     args = parser.parse_args()
     args.func(args)
