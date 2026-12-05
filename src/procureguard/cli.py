@@ -30,16 +30,20 @@ def run_agent(args):
     print(f"\n🛡️ Starting ProcureGuard run for '{args.query}' (Max unit price: ${args.max_price:.2f})...")
 
     async def _run():
-        winning = await agent.execute_procurement_run(req, base_url=args.suppliers_url)
-        print(f"\n✅ Winning offer selected: {winning.title} from {winning.vendor_name}")
-        print(
-            f"💰 Landed Cost: ${winning.total_landed_cost:.2f} "
-            f"(Price: ${winning.price:.2f} + Shipping: ${winning.shipping_fee:.2f}) "
-            f"| Est. Savings: ${agent.estimated_savings:.2f}"
-        )
-        print(f"🛡️ Candidates evaluated: {len(agent.evaluation_matrix)} | Traps quarantined: {len(policy.quarantined_items)}")
-        print("\n⚠️ HALTED AT CHECKOUT: Human approval required before order placement.")
-        print(f"Audit log updated at: {settings.audit_log_path}")
+        try:
+            winning = await agent.execute_procurement_run(req, base_url=args.suppliers_url)
+            print(f"\n✅ Winning offer selected: {winning.title} from {winning.vendor_name}")
+            print(
+                f"💰 Landed Cost: ${winning.total_landed_cost:.2f} "
+                f"(Price: ${winning.price:.2f} + Shipping: ${winning.shipping_fee:.2f}) "
+                f"| Est. Savings: ${agent.estimated_savings:.2f}"
+            )
+            print(f"🛡️ Candidates evaluated: {len(agent.evaluation_matrix)} | Traps quarantined: {len(policy.quarantined_items)}")
+            print("\n⚠️ HALTED AT CHECKOUT: Human approval required before order placement.")
+            print(f"Audit log updated at: {settings.audit_log_path}")
+        finally:
+            await agent.controller.close()
+            await asyncio.sleep(0.05)
 
     asyncio.run(_run())
 
@@ -74,9 +78,11 @@ def schedule_agent(args):
                     f"✅ [Cycle #{cycle}] Best Offer: {winning.title} ({winning.vendor_name}) "
                     f"@ ${winning.total_landed_cost:.2f} | Halted at Checkout Gate."
                 )
-                await agent.controller.close()
             except Exception as exc:
                 print(f"⚠️ [Cycle #{cycle}] Run ended: {exc}")
+            finally:
+                await agent.controller.close()
+                await asyncio.sleep(0.05)
 
             if args.max_cycles > 0 and cycle >= args.max_cycles:
                 print("\n🏁 Scheduled cycles completed.")
