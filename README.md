@@ -51,11 +51,11 @@ playwright install chromium
 cp .env.example .env
 ```
 
-### 4. Run the Full Test Suite (Including Trap Pack)
+### 4. Run the Full Test Suite (Including Trap Pack & Universal Browser Modes)
 ```bash
 pytest -v
 ```
-*Expected: 46 passed tests covering policy guardrails, hash chain integrity, prompt injection hygiene, mock supplier flows, parallel browser automation, SQLite persistence, scheduler ticks, and live dashboard telemetry.*
+*Expected: 52 passed tests covering policy guardrails, SSRF protection, hash chain integrity, prompt injection hygiene, mock supplier flows, parallel procurement, Web Research, Form Auto-Fill, Security & QA Audits, Page Watcher diffs, SQLite persistence, scheduler ticks, and live dashboard telemetry.*
 
 ---
 
@@ -77,6 +77,12 @@ python -m procureguard.cli run --query "Chair" --max-price 300.0
 
 # Recurring scheduled unattended watchlist loop
 python -m procureguard.cli schedule --query "Chair" --max-price 300.0 --interval 60
+
+# Universal Browser Agent CLI modes (research, form, audit, watch)
+python -m procureguard.cli browse --mode research --url http://localhost:8000/sandbox/news
+python -m procureguard.cli browse --mode audit --url http://localhost:8000/sandbox/news
+python -m procureguard.cli browse --mode watch --url http://localhost:8000/sandbox/status
+python -m procureguard.cli browse --mode form --url http://localhost:8000/sandbox/portal --fields '{"vendor_name":"Acme","budget":"450"}'
 ```
 
 ### Step 3: Watch Unattended Execution & Authorize (or Reject) Checkout
@@ -108,15 +114,15 @@ procureguard/
 │   └── procureguard/
 │       ├── approval/           # Cryptographic single-use token manager
 │       ├── audit/              # SHA-256 hash-chained immutable audit logger
-│       ├── browser/            # Concurrent Playwright controller, extractor, agent
+│       ├── browser/            # Procurement + Universal Browser Agent (Research, Forms, Audit, Watcher)
 │       ├── config/             # Typed Pydantic Settings & environment loader
-│       ├── core/               # Domain models (ProductListing, CartState) & errors
-│       ├── monitoring/         # FastAPI Live Dashboard, 6-lang i18n, Light/Dark themes & SSE
-│       ├── policy/             # Guardrails, Trap Pack sanitizer & offer comparison engine
+│       ├── core/               # Domain models (ProductListing, CartState, BrowserTaskRequest) & errors
+│       ├── monitoring/         # FastAPI Universal Monitor, 6-lang i18n, Light/Dark themes & SSE
+│       ├── policy/             # Guardrails, SSRF & domain allowlist, Trap Pack sanitizer
 │       ├── scheduler/          # Async recurring watchlist procurement runner
-│       ├── storage/            # Zero-dependency SQLite persistence (runs & watchlists)
-│       ├── suppliers/          # 3 realistic mock supplier web stores (Apex, Bolt, Prime)
-│       └── cli.py              # Unified command line interface (serve, run, schedule, verify-audit)
+│       ├── storage/            # Zero-dependency SQLite persistence (runs, tasks, snapshots, watchlists)
+│       ├── suppliers/          # 3 mock supplier stores + 3 universal sandbox portals
+│       └── cli.py              # Unified CLI (serve, run, schedule, browse, verify-audit)
 ├── tests/
 │   ├── test_audit.py                  # Hash chain linking & tamper detection tests
 │   ├── test_config.py                 # Configuration loading & validation tests
@@ -125,7 +131,8 @@ procureguard/
 │   ├── test_storage_and_scheduler.py  # SQLite persistence & scheduler unit tests
 │   ├── test_suppliers.py              # Mock stores auth, cart & checkout tests
 │   ├── test_agent.py                  # End-to-end concurrent browser & approval/reject tests
-│   └── test_traps.py                  # Trap Pack hostile prompt & anomaly tests
+│   ├── test_traps.py                  # Trap Pack hostile prompt & anomaly tests
+│   └── test_universal_agent.py        # Universal Research, Form Gate, Audit, Watcher & SSRF tests
 └── traces/
     ├── run_trace_20261129.jsonl # Complete verified run log
     └── trace_summary.md        # Step-by-step trace walkthrough
