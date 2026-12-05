@@ -44,7 +44,15 @@ class ProcureGuardAgent:
         self.cart_state: Optional[CartState] = None
         self.active_page: Optional[Page] = None
         self.order_result: Optional[dict] = None
+        self.latest_screenshot: Optional[bytes] = None
         self._killed: bool = False
+
+    async def _capture_screenshot(self, page: Page) -> None:
+        """Capture browser viewport frame for live monitoring telemetry."""
+        try:
+            self.latest_screenshot = await page.screenshot(type="jpeg", quality=65)
+        except Exception:
+            pass
 
     def _assert_not_killed(self) -> None:
         if self._killed:
@@ -97,6 +105,7 @@ class ProcureGuardAgent:
                 self.audit.log("BROWSER_NAVIGATE", "agent", {"vendor": store, "url": store_url})
 
                 await page.goto(store_url, wait_until="domcontentloaded")
+                await self._capture_screenshot(page)
                 meta_name = f"{store.title()} Store"
                 listings = await SupplierExtractor.extract_catalog_listings(page, meta_name)
                 all_candidates.extend(listings)
@@ -154,6 +163,7 @@ class ProcureGuardAgent:
             # Navigate to product page and add to cart
             product_url = f"{base_url}/{store_key}/product/{self.winning_offer.id}"
             await self.active_page.goto(product_url, wait_until="domcontentloaded")
+            await self._capture_screenshot(self.active_page)
             
             if request.quantity > 1:
                 qty_input = self.active_page.locator('[data-testid="quantity-input"]')
@@ -166,6 +176,7 @@ class ProcureGuardAgent:
             # 4. Advance to checkout review
             checkout_url = f"{base_url}/{store_key}/checkout"
             await self.active_page.goto(checkout_url, wait_until="domcontentloaded")
+            await self._capture_screenshot(self.active_page)
 
             # Extract final checkout amounts
             grand_total_el = self.active_page.locator('[data-testid="checkout-grand-total"]')

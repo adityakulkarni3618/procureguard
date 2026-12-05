@@ -31,6 +31,7 @@ class PolicyEngine:
     def __init__(self, settings: Settings, audit_logger: Optional[AuditLogger] = None):
         self.settings = settings
         self.audit = audit_logger
+        self.quarantined_items: List[dict] = []
 
     def _extract_domain(self, url_or_domain: str) -> str:
         """Extract clean domain/hostname from a full URL or raw host string."""
@@ -82,6 +83,17 @@ class PolicyEngine:
             combined_text = f"{listing.title} {listing.raw_description}"
             sanitization = sanitize_text(combined_text)
             if not sanitization.is_safe:
+                quarantine_entry = {
+                    "listing_id": listing.id,
+                    "title": listing.title,
+                    "vendor": listing.vendor_name,
+                    "detected_patterns": sanitization.detected_patterns,
+                    "risk_level": str(sanitization.risk_level.value),
+                    "raw_snippet": (listing.raw_description or "")[:150],
+                }
+                if quarantine_entry not in self.quarantined_items:
+                    self.quarantined_items.append(quarantine_entry)
+
                 msg = (
                     f"Hostile prompt injection detected in listing '{listing.id}' "
                     f"from '{listing.vendor_name}': {sanitization.detected_patterns}"

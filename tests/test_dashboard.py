@@ -58,3 +58,52 @@ def test_emergency_kill_endpoint(dash_client: TestClient):
     assert res.status_code == 200
     assert res.json()["status"] == "KILLED"
     assert ctx.is_killed is True
+
+
+def test_dashboard_themes_i18n_and_interactive_endpoints(dash_client: TestClient):
+    # 1. Verify HTML includes theme switcher, language selector, and policy sliders
+    html = dash_client.get("/").text
+    assert '[data-theme="light"]' in html
+    assert '[data-theme="dark"]' in html
+    assert 'id="lang-select"' in html
+    assert 'id="slider-price"' in html
+    assert 'id="slider-budget"' in html
+    assert 'id="quarantine-card"' in html
+
+    # 2. Verify translations endpoint covers all 6 languages with consistent keys
+    trans_res = dash_client.get("/api/translations")
+    assert trans_res.status_code == 200
+    translations = trans_res.json()
+    expected_langs = {"en", "es", "hi", "de", "fr", "ja"}
+    assert expected_langs.issubset(translations.keys())
+    base_keys = set(translations["en"].keys())
+    for lang in expected_langs:
+        assert set(translations[lang].keys()) == base_keys
+
+    # 3. Verify standby SVG screenshot endpoint
+    shot_res = dash_client.get("/api/screenshot")
+    assert shot_res.status_code == 200
+    assert "PROCUREGUARD VIEWPORT STANDBY" in shot_res.text
+
+    # 4. Verify quarantine inspector endpoint
+    q_res = dash_client.get("/api/quarantine")
+    assert q_res.status_code == 200
+    assert "items" in q_res.json()
+
+    # 5. Verify tamper simulation & restore cycle
+    if len(ctx.audit.get_all_records()) < 2:
+        ctx.audit.log("TEST_EVENT", "test_runner", {"ok": True})
+
+    tamper_res = dash_client.post("/api/tamper")
+    assert tamper_res.status_code == 200
+    assert tamper_res.json()["status"] == "TAMPERED"
+
+    verify_tampered = dash_client.get("/api/verify").json()
+    assert verify_tampered["is_valid"] is False
+
+    restore_res = dash_client.post("/api/restore")
+    assert restore_res.status_code == 200
+    assert restore_res.json()["status"] == "RESTORED"
+
+    verify_clean = dash_client.get("/api/verify").json()
+    assert verify_clean["is_valid"] is True

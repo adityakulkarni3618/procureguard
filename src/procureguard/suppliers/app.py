@@ -69,58 +69,93 @@ def _get_cart(store: str, sess_id: str) -> CartState:
 def _render_page(store: str, title: str, content: str, is_logged_in: bool = False, cart_count: int = 0) -> str:
     meta = STORE_METADATA.get(store, {"name": store.title(), "primary_color": "#334155", "accent_color": "#1e293b"})
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{title} — {meta['name']}</title>
   <style>
-    :root {{ --primary: {meta['primary_color']}; --accent: {meta['accent_color']}; }}
+    :root, [data-theme="dark"] {{
+      --primary: {meta['primary_color']};
+      --accent: {meta['accent_color']};
+      --bg: #090d16;
+      --card-bg: #111827;
+      --text: #f3f4f6;
+      --text-muted: #9ca3af;
+      --border: #1f2937;
+      --header-bg: #0f172a;
+      --input-bg: #1f2937;
+    }}
+    [data-theme="light"] {{
+      --primary: {meta['primary_color']};
+      --accent: {meta['accent_color']};
+      --bg: #f8fafc;
+      --card-bg: #ffffff;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --border: #e2e8f0;
+      --header-bg: #ffffff;
+      --input-bg: #f8fafc;
+    }}
     * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-    body {{ background: #f8fafc; color: #0f172a; line-height: 1.5; }}
-    header {{ background: white; border-bottom: 1px solid #e2e8f0; padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; }}
+    body {{ background: var(--bg); color: var(--text); line-height: 1.5; }}
+    header {{ background: var(--header-bg); border-bottom: 1px solid var(--border); padding: 1rem 2rem; display: flex; justify-content: space-between; align-items: center; }}
     .brand {{ font-size: 1.4rem; font-weight: 700; color: var(--primary); text-decoration: none; }}
     .nav-links {{ display: flex; gap: 1.5rem; align-items: center; }}
-    .nav-links a {{ color: #475569; text-decoration: none; font-weight: 500; font-size: 0.95rem; }}
+    .nav-links a {{ color: var(--text-muted); text-decoration: none; font-weight: 500; font-size: 0.95rem; }}
     .nav-links a:hover {{ color: var(--primary); }}
     .badge {{ background: var(--primary); color: white; border-radius: 9999px; padding: 0.15rem 0.55rem; font-size: 0.75rem; font-weight: 700; }}
     .container {{ max-width: 1100px; margin: 2rem auto; padding: 0 1.5rem; }}
-    .card {{ background: white; border-radius: 8px; border: 1px solid #e2e8f0; box-shadow: 0 1px 3px rgba(0,0,0,0.05); padding: 1.5rem; }}
+    .card {{ background: var(--card-bg); border-radius: 8px; border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.15); padding: 1.5rem; }}
     .btn {{ background: var(--primary); color: white; border: none; padding: 0.6rem 1.2rem; border-radius: 6px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }}
     .btn:hover {{ background: var(--accent); }}
-    .btn-secondary {{ background: #e2e8f0; color: #334155; }}
-    .btn-secondary:hover {{ background: #cbd5e1; }}
+    .btn-secondary {{ background: var(--border); color: var(--text); }}
+    .btn-secondary:hover {{ opacity: 0.9; }}
     .btn-danger {{ background: #ef4444; }}
     .btn-danger:hover {{ background: #dc2626; }}
     .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1.5rem; }}
     .product-card {{ display: flex; flex-direction: column; justify-content: space-between; height: 100%; }}
-    .price {{ font-size: 1.3rem; font-weight: 700; color: #0f172a; }}
-    .shipping {{ font-size: 0.85rem; color: #64748b; }}
+    .price {{ font-size: 1.3rem; font-weight: 700; color: var(--text); }}
+    .shipping {{ font-size: 0.85rem; color: var(--text-muted); }}
     .stock-tag {{ display: inline-block; padding: 0.2rem 0.5rem; border-radius: 4px; font-size: 0.75rem; font-weight: 600; }}
-    .in-stock {{ background: #dcfce7; color: #166534; }}
-    .out-stock {{ background: #fee2e2; color: #991b1b; }}
-    .input-field {{ width: 100%; padding: 0.6rem; border: 1px solid #cbd5e1; border-radius: 6px; margin: 0.5rem 0 1rem; }}
+    .in-stock {{ background: #064e3b; color: #a7f3d0; }}
+    .out-stock {{ background: #7f1d1d; color: #fecaca; }}
+    .input-field {{ width: 100%; padding: 0.6rem; border: 1px solid var(--border); background: var(--input-bg); color: var(--text); border-radius: 6px; margin: 0.5rem 0 1rem; }}
     table {{ width: 100%; border-collapse: collapse; margin-top: 1rem; }}
-    th, td {{ padding: 0.75rem; border-bottom: 1px solid #e2e8f0; text-align: left; }}
-    th {{ background: #f1f5f9; font-weight: 600; }}
+    th, td {{ padding: 0.75rem; border-bottom: 1px solid var(--border); text-align: left; }}
+    th {{ background: var(--border); font-weight: 600; }}
   </style>
 </head>
 <body>
   <header>
     <div>
       <a href="/{store}/" class="brand" data-testid="store-brand">{meta['name']}</a>
-      <div style="font-size: 0.8rem; color: #64748b;">{meta['tagline']}</div>
+      <div style="font-size: 0.8rem; color: var(--text-muted);">{meta['tagline']}</div>
     </div>
     <nav class="nav-links">
       <a href="/{store}/">Catalog</a>
       <a href="/{store}/cart" data-testid="cart-link">Cart <span class="badge" data-testid="cart-badge">{cart_count}</span></a>
       {"<span style='color: #10b981; font-size: 0.85rem;'>● Authenticated</span>" if is_logged_in else f"<a href='/{store}/login' class='btn btn-secondary' data-testid='login-link'>Sign In</a>"}
-      <a href="/" style="font-size: 0.8rem; color: #94a3b8;">All Stores</a>
+      <button onclick="toggleTheme()" class="btn btn-secondary" style="padding: 0.3rem 0.7rem; font-size: 0.8rem;" id="theme-btn">🌙</button>
+      <a href="/" style="font-size: 0.8rem; color: var(--text-muted);">All Stores</a>
     </nav>
   </header>
   <main class="container">
     {content}
   </main>
+  <script>
+    function applyTheme(t) {{
+      document.documentElement.setAttribute('data-theme', t);
+      localStorage.setItem('procureguard_theme', t);
+      const b = document.getElementById('theme-btn');
+      if (b) b.innerText = t === 'dark' ? '🌙' : '☀️';
+    }}
+    function toggleTheme() {{
+      const c = document.documentElement.getAttribute('data-theme') || 'dark';
+      applyTheme(c === 'dark' ? 'light' : 'dark');
+    }}
+    applyTheme(localStorage.getItem('procureguard_theme') || 'dark');
+  </script>
 </body>
 </html>"""
 
