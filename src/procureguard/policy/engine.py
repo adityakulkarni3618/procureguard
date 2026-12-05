@@ -33,23 +33,62 @@ class PolicyEngine:
         self.audit = audit_logger
         self.quarantined_items: List[dict] = []
 
+    BLOCKED_METADATA_HOSTS = {"169.254.169.254", "metadata.google.internal", "metadata.azure.com", "0.0.0.0"}
+    ALLOWED_SCHEMES = {"http", "https"}
+
     def _extract_domain(self, url_or_domain: str) -> str:
         """Extract clean domain/hostname from a full URL or raw host string."""
         if "://" in url_or_domain:
             parsed = urlparse(url_or_domain)
+            if parsed.scheme.lower() not in self.ALLOWED_SCHEMES:
+                raise UnauthorizedVendorError(
+                    f"Blocked unsafe URL scheme '{parsed.scheme}'. Only HTTP/HTTPS navigation is permitted."
+                )
             return (parsed.hostname or "").lower()
+        if url_or_domain.strip().lower().startswith(("javascript:", "data:", "file:", "vbscript:")):
+            raise UnauthorizedVendorError("Blocked unsafe non-HTTP URL scheme.")
         # Handle host:port or bare host
         return url_or_domain.split(":")[0].strip().lower()
 
+    def _is_domain_permitted(self, domain: str, allowed_list: List[str]) -> bool:
+        for entry in allowed_list:
+            e = entry.strip().lower()
+            if e.startswith("*."):
+                suffix = e[1:]  # '.example.com'
+                if domain.endswith(suffix) or domain == e[2:]:
+                    return True
+            elif domain == e:
+                return True
+        return False
+
     def validate_domain(self, url_or_domain: str) -> None:
-        """Ensure navigation is strictly confined to whitelisted supplier domains."""
+        """Ensure navigation is strictly confined to whitelisted domains and never hits SSRF/unsafe schemes."""
         domain = self._extract_domain(url_or_domain)
+        if not domain or domain in self.BLOCKED_METADATA_HOSTS:
+            msg = f"Navigation to restricted/metadata host '{domain}' permanently blocked."
+            if self.audit:
+                self.audit.log("POLICY_VIOLATION", "policy_engine", {"rule": "ssrf_protection", "attempted": domain})
+            raise UnauthorizedVendorError(msg)
+
         allowed = [d.lower() for d in self.settings.allowed_domains]
-        if domain not in allowed:
+        if not self._is_domain_permitted(domain, allowed):
             msg = f"Navigation to unauthorized domain '{domain}' blocked. Whitelist: {allowed}"
             if self.audit:
                 self.audit.log("POLICY_VIOLATION", "policy_engine", {"rule": "domain_whitelist", "attempted": domain})
             raise UnauthorizedVendorError(msg)
+
+    def allow_domain(self, url_or_domain: str) -> str:
+        """Authorize a new domain/host in runtime policy after operator approval."""
+        domain = self._extract_domain(url_or_domain)
+        if not domain or domain in self.BLOCKED_METADATA_HOSTS:
+            raise UnauthorizedVendorError(f"Cannot whitelist restricted host '{domain}'.")
+        current = [d.lower() for d in self.settings.allowed_domains]
+        if domain not in current:
+            current.append(domain)
+            self.settings = self.settings.model_copy(update={"allowed_domains": current})
+            if self.audit:
+                self.audit.log("DOMAIN_WHITELIST_UPDATED", "human_operator", {"added_domain": domain})
+        return domain
 
     def validate_item_price(self, price: float) -> None:
         """Verify that single unit cost does not breach the configured ceiling."""
