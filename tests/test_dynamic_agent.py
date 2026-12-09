@@ -191,3 +191,59 @@ async def test_dynamic_shorthand_fuzzy_click_login_and_dom_observation(dynamic_l
             f"Open {dynamic_live_server}/sandbox/portal, click NonexistentMagicButton999",
             base_url=dynamic_live_server,
         )
+
+
+@pytest.mark.asyncio
+async def test_dynamic_travel_irctc_booking_and_payment_gate(dynamic_live_server: str, dynamic_env):
+    from datetime import date, timedelta
+
+    agent, policy, audit, _ = dynamic_env
+    prompt = "Go and book my tomorrow's ticket from Pune to Solapur in CC of Vande Bharat train through IRCTC"
+
+    # 1. Verify sandbox routing & parameter extraction
+    plan = agent.plan_deterministic(prompt, base_url=dynamic_live_server, execution_target="sandbox")
+    assert plan.routed_mode == BrowserTaskMode.TRAVEL_BOOKING
+    assert plan.travel_params["origin"] == "Pune"
+    assert plan.travel_params["destination"] == "Solapur"
+    assert plan.travel_params["travel_date"] == (date.today() + timedelta(days=1)).isoformat()
+    assert plan.travel_params["travel_class"] == "CC"
+    assert "vande bharat" in plan.travel_params["train_query"].lower()
+
+    # 2. Verify live-web routing targets IRCTC
+    live_plan = agent.plan_deterministic(prompt, base_url=dynamic_live_server, execution_target="live")
+    assert "irctc.co.in" in live_plan.urls[0]
+
+    # 3. Execute end-to-end in Playwright -> MUST halt before payment authorization
+    res = await agent.execute_instruction(prompt, base_url=dynamic_live_server, execution_target="sandbox")
+    assert res.mode == BrowserTaskMode.TRAVEL_BOOKING
+    assert res.requires_human_approval is True
+    assert agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+
+    # 4. Human authorizes payment -> E-ticket booked with PNR
+    final_res = await agent.approve_pending_and_resume()
+    assert final_res.status == "COMPLETED"
+    assert "PNR-" in (final_res.findings[-1].get("clean_excerpt") or "")
+
+
+@pytest.mark.asyncio
+async def test_dynamic_news_find_and_play_plus_captcha_halt(dynamic_live_server: str, dynamic_env):
+    agent, *_ = dynamic_env
+
+    # 1. Live mode routes "play current news" to YouTube search
+    live_plan = agent.plan_deterministic(
+        "Check and find or play current news",
+        base_url=dynamic_live_server,
+        execution_target="live",
+    )
+    assert live_plan.routed_mode == BrowserTaskMode.MEDIA_NEWS
+    assert "youtube.com/results" in live_plan.urls[0]
+
+    # 2. Sandbox mode finds and plays briefing on /sandbox/media
+    res = await agent.execute_instruction(
+        "Check and find or play current news",
+        base_url=dynamic_live_server,
+        execution_target="sandbox",
+    )
+    assert res.mode == BrowserTaskMode.MEDIA_NEWS
+    assert res.status == "COMPLETED"
+    assert "NOW PLAYING:" in (res.findings[-1].get("clean_excerpt") or "")
