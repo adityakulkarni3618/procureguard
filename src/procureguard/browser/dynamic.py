@@ -1,6 +1,7 @@
 """Dynamic Natural-Language Browser Planner, Live DOM Observer, and Resilient Executor."""
 
 import asyncio
+from datetime import date, timedelta
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
+from urllib.parse import quote_plus
 import httpx
 from playwright.async_api import Page
 
@@ -44,7 +46,7 @@ LOGIN_REGEX = re.compile(
     re.I,
 )
 RISKY_ACTION_PATTERN = re.compile(
-    r"\b(?:submit|place\s+order|pay|checkout|confirm\s+order|delete|remove\s+account|purchase|buy\s+now)\b",
+    r"\b(?:submit|place\s+order|pay|checkout|confirm\s+order|confirm\s+booking|book\s+ticket|authorize|delete|remove\s+account|purchase|buy\s+now)\b",
     re.I,
 )
 
@@ -106,13 +108,15 @@ def _split_clauses(text: str) -> List[str]:
 
 
 def _resolve_shortcut_url(clause: str, base_url: str) -> Optional[str]:
-    """Resolve friendly shorthand names (apex, bolt, prime, portal, news, status) or bare domains into full URLs."""
+    """Resolve friendly shorthand names (apex, bolt, prime, portal, rail, media, news, status) or bare domains."""
     base = base_url.rstrip("/")
     shortcut_map = {
         r"\b(?:apex(?:\s+office|\s+store)?)\b": f"{base}/apex/",
         r"\b(?:bolt(?:\s+supply|\s+store)?)\b": f"{base}/bolt/",
         r"\b(?:prime(?:\s+quarters|\s+store)?)\b": f"{base}/prime/",
         r"\b(?:vendor\s+portal|onboarding\s+portal|onboarding\s+form|portal)\b": f"{base}/sandbox/portal",
+        r"\b(?:irctc|railconnect|rail\s+portal|train\s+portal)\b": f"{base}/sandbox/rail",
+        r"\b(?:media\s+hub|news\s+player|live\s+news\s+hub)\b": f"{base}/sandbox/media",
         r"\b(?:market\s+intel|market\s+feed|news\s+feed|sandbox\s+news)\b": f"{base}/sandbox/news",
         r"\b(?:status\s+board|price\s+board|spot\s+monitor|sandbox\s+status)\b": f"{base}/sandbox/status",
         r"\b(?:supplier\s+hub|all\s+stores|sandbox)\b": f"{base}/",
@@ -125,6 +129,164 @@ def _resolve_shortcut_url(clause: str, base_url: str) -> Optional[str]:
     if bare:
         return f"https://{_clean_url(bare.group(1))}"
     return None
+
+
+def _resolve_relative_date(text: str) -> str:
+    """Convert natural-language date references into ISO YYYY-MM-DD."""
+    lower = text.lower()
+    if "day after tomorrow" in lower:
+        return (date.today() + timedelta(days=2)).isoformat()
+    if "tomorrow" in lower or "tomorrows" in lower or "tomorrow's" in lower:
+        return (date.today() + timedelta(days=1)).isoformat()
+    if "today" in lower:
+        return date.today().isoformat()
+    iso_m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
+    if iso_m:
+        return iso_m.group(1)
+    return (date.today() + timedelta(days=1)).isoformat()
+
+
+def _parse_travel_plan(
+    instruction: str,
+    base_url: str,
+    execution_target: str = "sandbox",
+) -> Optional[DynamicInstructionPlan]:
+    """Compile travel/train ticket prompts (e.g. Pune to Solapur in CC via IRCTC) into concrete steps."""
+    lower = instruction.lower()
+    is_travel = any(
+        kw in lower for kw in ("ticket", "train", "irctc", "flight", "bus", "pnr", "railway", "book my")
+    )
+    if not is_travel:
+        return None
+
+    route_m = re.search(
+        r"\bfrom\s+([A-Za-z][A-Za-z\s]{1,25}?)\s+to\s+([A-Za-z][A-Za-z\s]{1,25}?)(?=\s+(?:in|on|of|for|by|through|via|tomorrow|today|\d|,|$))",
+        instruction,
+        re.I,
+    )
+    origin = route_m.group(1).strip().title() if route_m else "Pune"
+    destination = route_m.group(2).strip().title() if route_m else "Solapur"
+    travel_date = _resolve_relative_date(instruction)
+
+    cls_m = re.search(r"\b(?:in\s+)?(CC|EC|3A|2A|1A|3E|SL|2S)\b", instruction, re.I)
+    travel_class = cls_m.group(1).upper() if cls_m else "CC"
+
+    train_query = ""
+    train_of_m = re.search(r"\bof\s+([A-Za-z0-9\s.-]{2,35}?)\s+train\b", instruction, re.I)
+    if train_of_m and "..." not in train_of_m.group(1):
+        train_query = train_of_m.group(1).strip()
+    else:
+        known_train = re.search(
+            r"\b(vande\s+bharat|shatabdi|siddheshwar|hutatma|rajdhani|duronto|deccan)\b",
+            instruction,
+            re.I,
+        )
+        if known_train:
+            train_query = known_train.group(1).strip()
+
+    use_live = execution_target == "live" or "irctc.co.in" in lower
+    params = {
+        "origin": origin,
+        "destination": destination,
+        "travel_date": travel_date,
+        "travel_class": travel_class,
+        "train_query": train_query,
+        "execution_target": "live" if use_live else "sandbox",
+    }
+
+    if use_live:
+        target_url = "https://www.irctc.co.in/nget/train-search"
+        actions = [
+            BrowserAction(action="goto", target=target_url),
+            BrowserAction(action="extract", target="live IRCTC availability / verification gate"),
+        ]
+    else:
+        rail_url = f"{base_url.rstrip('/')}/sandbox/rail"
+        actions = [
+            BrowserAction(action="goto", target=rail_url),
+            BrowserAction(action="fill", target="origin", value=origin),
+            BrowserAction(action="fill", target="destination", value=destination),
+            BrowserAction(action="fill", target="travel_date", value=travel_date),
+            BrowserAction(action="select", target="travel_class", value=travel_class),
+        ]
+        if train_query:
+            actions.append(BrowserAction(action="fill", target="train_query", value=train_query))
+        actions.extend(
+            [
+                BrowserAction(action="click", target="rail-search-btn", requires_approval=False),
+                BrowserAction(action="click", target=f"Select & Book {travel_class}", requires_approval=False),
+                BrowserAction(action="click", target="confirm-booking-btn", requires_approval=True),
+            ]
+        )
+        target_url = rail_url
+
+    return DynamicInstructionPlan(
+        instruction=instruction,
+        routed_mode=BrowserTaskMode.TRAVEL_BOOKING,
+        planner_source="deterministic_nlu",
+        urls=[target_url],
+        travel_params=params,
+        actions=actions,
+    )
+
+
+def _parse_media_news_plan(
+    instruction: str,
+    base_url: str,
+    execution_target: str = "sandbox",
+) -> Optional[DynamicInstructionPlan]:
+    """Compile news & media playback prompts (e.g. 'check and find or play current news')."""
+    lower = instruction.lower()
+    is_media_news = any(
+        kw in lower for kw in ("news", "headline", "breaking", "play ", "watch ", "youtube", "live stream", "briefing")
+    )
+    if not is_media_news:
+        return None
+    if any(kw in lower for kw in ("ticket", "train", "irctc", "buy", "cheapest", "audit")):
+        return None
+
+    wants_play = any(kw in lower for kw in ("play", "watch", "listen", "stream"))
+    # Extract optional topic
+    topic = re.sub(
+        r"\b(?:check|and|find|or|play|watch|listen|to|the|current|latest|breaking|today'?s|live|news|headlines|briefing|video|on|youtube|please|some)\b",
+        " ",
+        instruction,
+        flags=re.I,
+    )
+    topic = re.sub(r"\s+", " ", topic).strip(" .,!?")
+    use_live = execution_target == "live" or "youtube.com" in lower or "news.google.com" in lower
+
+    if use_live:
+        q = quote_plus(f"{topic} live news".strip() if topic else "current breaking news live")
+        target_url = (
+            f"https://www.youtube.com/results?search_query={q}"
+            if wants_play or "youtube" in lower
+            else f"https://news.google.com/search?q={q}"
+        )
+        actions = [
+            BrowserAction(action="goto", target=target_url),
+            BrowserAction(action="wait", value="1.5"),
+            BrowserAction(action="extract", target="live news headlines and media links"),
+        ]
+    else:
+        media_url = f"{base_url.rstrip('/')}/sandbox/media"
+        actions = [BrowserAction(action="goto", target=media_url)]
+        if topic:
+            actions.append(BrowserAction(action="fill", target="news-search-input", value=topic))
+            actions.append(BrowserAction(action="click", target="Search", requires_approval=False))
+        if wants_play:
+            actions.append(BrowserAction(action="click", target="play-news-btn-0", requires_approval=False))
+        actions.append(BrowserAction(action="extract", target="headlines and player status"))
+        target_url = media_url
+
+    return DynamicInstructionPlan(
+        instruction=instruction,
+        routed_mode=BrowserTaskMode.MEDIA_NEWS,
+        planner_source="deterministic_nlu",
+        urls=[target_url],
+        media_params={"topic": topic or "current news", "wants_play": wants_play, "execution_target": "live" if use_live else "sandbox"},
+        actions=actions,
+    )
 
 
 class DynamicBrowserAgent:
@@ -304,11 +466,28 @@ class DynamicBrowserAgent:
         except Exception:
             return None
 
-    def plan_deterministic(self, instruction: str, base_url: str = "http://localhost:8000") -> DynamicInstructionPlan:
-        """Deterministically parse natural language (including shorthand store/sandbox names) into a safe action plan."""
+    def plan_deterministic(
+        self,
+        instruction: str,
+        base_url: str = "http://localhost:8000",
+        execution_target: str = "sandbox",
+    ) -> DynamicInstructionPlan:
+        """Deterministically parse natural language (travel, news/media, shopping, or DOM steps) into a safe plan."""
         text = instruction.strip()
         lower = text.lower()
         explicit_urls = [_clean_url(u) for u in URL_REGEX.findall(text)]
+
+        # 0A. Travel / Railway ticket booking intent (e.g., IRCTC Pune->Solapur CC)
+        if not explicit_urls or "irctc.co.in" in lower or "/sandbox/rail" in lower:
+            travel_plan = _parse_travel_plan(text, base_url=base_url, execution_target=execution_target)
+            if travel_plan is not None:
+                return travel_plan
+
+        # 0B. News & Media find/play intent (when not explicitly auditing market feed)
+        if (not explicit_urls or "youtube.com" in lower or "news.google.com" in lower or "/sandbox/media" in lower) and "/sandbox/news" not in lower:
+            media_plan = _parse_media_news_plan(text, base_url=base_url, execution_target=execution_target)
+            if media_plan is not None:
+                return media_plan
 
         # 1. Procurement intent (no explicit URLs or store-specific shopping without nav verbs)
         has_nav_verb = bool(re.search(r"\b(?:open|go\s+to|visit|navigate|browse|load)\b", lower))
@@ -498,12 +677,51 @@ class DynamicBrowserAgent:
             actions=actions[: self.max_steps],
         )
 
-    async def plan(self, instruction: str, base_url: str = "http://localhost:8000") -> DynamicInstructionPlan:
-        """Build execution plan using configured LLM planner if present, else deterministic NLU."""
+    async def plan(
+        self,
+        instruction: str,
+        base_url: str = "http://localhost:8000",
+        execution_target: str = "sandbox",
+    ) -> DynamicInstructionPlan:
+        """Build execution plan using deterministic task routers, optional LLM planner, and NLU."""
+        # Fast deterministic domain routers for Travel & Media/News so travel dates & safety gates are guaranteed
+        det_plan = self.plan_deterministic(instruction, base_url=base_url, execution_target=execution_target)
+        if det_plan.routed_mode in (BrowserTaskMode.TRAVEL_BOOKING, BrowserTaskMode.MEDIA_NEWS, BrowserTaskMode.PROCUREMENT):
+            return det_plan
         llm_plan = await self._try_llm_plan(instruction, base_url=base_url)
         if llm_plan is not None:
             return llm_plan
-        return self.plan_deterministic(instruction, base_url=base_url)
+        return det_plan
+
+    async def detect_captcha_or_bot_gate(self, page: Page) -> Optional[str]:
+        """Detect CAPTCHA / anti-bot / human-verification challenges without attempting to bypass them."""
+        try:
+            detected = await page.evaluate(
+                """() => {
+                    const selectors = [
+                        'iframe[src*="recaptcha"]',
+                        'iframe[src*="hcaptcha"]',
+                        'iframe[src*="challenges.cloudflare.com"]',
+                        '.g-recaptcha',
+                        '.h-captcha',
+                        '.cf-turnstile',
+                        'img[alt*="captcha" i]',
+                        'input[name*="captcha" i]',
+                        '#captcha'
+                    ];
+                    for (const sel of selectors) {
+                        if (document.querySelector(sel)) return `CAPTCHA element detected (${sel})`;
+                    }
+                    const txt = (document.body ? document.body.innerText : '').toLowerCase();
+                    if (txt.includes('verify you are human') || txt.includes('are you a robot') || txt.includes('enter captcha')) {
+                        return 'Human verification / CAPTCHA prompt detected on page';
+                    }
+                    return null;
+                }"""
+            )
+            return detected
+        except Exception:
+            return None
 
     async def _resolve_and_fill(self, page: Page, field_key: str, value: str, select_mode: bool = False) -> str:
         """Locate visible form field via exact selector, label, or fuzzy live DOM matching."""
@@ -673,11 +891,12 @@ class DynamicBrowserAgent:
         base_url: str = "http://localhost:8000",
         auto_allow_domain: bool = False,
         strict_quarantine: bool = True,
+        execution_target: str = "sandbox",
     ) -> BrowserTaskResult:
         """Plan and execute an arbitrary natural-language user prompt with retries and DOM observation."""
         self._assert_not_killed()
         self.executed_steps = []
-        plan = await self.plan(instruction, base_url=base_url)
+        plan = await self.plan(instruction, base_url=base_url, execution_target=execution_target)
         self.current_plan = plan
         self.audit.log(
             "DYNAMIC_PLAN_CREATED",
@@ -785,6 +1004,36 @@ class DynamicBrowserAgent:
                         {"step": len(self.executed_steps) + 1, "action": "goto", "target": act.target, "ms": ms, "status": "DONE"}
                     )
 
+                    # Mandatory guardrail: stop immediately if target page presents a CAPTCHA / anti-bot wall
+                    captcha_reason = await self.detect_captcha_or_bot_gate(self.active_page)
+                    if captcha_reason:
+                        observed = await self.observe_dom(self.active_page)
+                        self.state = AgentState.WAITING_FOR_HUMAN_APPROVAL
+                        self.audit.log(
+                            "CAPTCHA_OR_HUMAN_CHECK_DETECTED",
+                            "policy_engine",
+                            {"url": self.active_page.url, "reason": captcha_reason},
+                        )
+                        res = BrowserTaskResult(
+                            mode=self.current_plan.routed_mode if self.current_plan else BrowserTaskMode.DYNAMIC_COMMAND,
+                            target_url=self.active_page.url,
+                            status="WAITING_FOR_HUMAN_APPROVAL",
+                            title=await self.active_page.title(),
+                            summary={"blocked_by": captcha_reason, "action_required": "Complete verification manually in visible browser window."},
+                            findings=self.executed_steps,
+                            markdown_report=(
+                                f"# ⚠️ Human Verification / CAPTCHA Required\n"
+                                f"- **URL**: {self.active_page.url}\n"
+                                f"- **Reason**: {captcha_reason}\n"
+                                f"- **Policy**: ProcureGuard never bypasses CAPTCHAs or anti-bot gates. "
+                                f"Please solve verification directly in the visible Chromium window."
+                            ),
+                            requires_human_approval=True,
+                            observed_elements=observed,
+                        )
+                        self.last_result = res
+                        return res
+
                 elif verb == "search" and act.value:
                     self.state = AgentState.EXTRACTING
 
@@ -848,7 +1097,7 @@ class DynamicBrowserAgent:
                         )
                         report = self._build_markdown_report(extracted_findings, paused_action=resolved_txt)
                         res = BrowserTaskResult(
-                            mode=BrowserTaskMode.DYNAMIC_COMMAND,
+                            mode=self.current_plan.routed_mode if self.current_plan else BrowserTaskMode.DYNAMIC_COMMAND,
                             target_url=self.active_page.url,
                             status="WAITING_FOR_HUMAN_APPROVAL",
                             title=await self.active_page.title(),
@@ -921,7 +1170,7 @@ class DynamicBrowserAgent:
             final_observed = extracted_findings[-1].get("observed_elements", self.last_observed_elements) if extracted_findings else self.last_observed_elements
             report = self._build_markdown_report(extracted_findings)
             res = BrowserTaskResult(
-                mode=BrowserTaskMode.DYNAMIC_COMMAND,
+                mode=self.current_plan.routed_mode if self.current_plan else BrowserTaskMode.DYNAMIC_COMMAND,
                 target_url=final_url,
                 status="COMPLETED",
                 title=final_title,
