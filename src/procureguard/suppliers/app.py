@@ -220,6 +220,16 @@ def hub_directory():
       <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.5rem;">Mutable spot-pricing monitor for Page Watcher diff detection.</p>
       <div class="hub-btn">Open Board</div>
     </a>
+    <a href="/sandbox/rail" class="hub-card" data-testid="hub-sandbox-rail">
+      <h3>🚆 IRCTC-Style Rail Ticket Sandbox</h3>
+      <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.5rem;">Train search (Pune → Solapur, CC/EC/3A/SL), seat selection &amp; payment gate.</p>
+      <div class="hub-btn">Book Train</div>
+    </a>
+    <a href="/sandbox/media" class="hub-card" data-testid="hub-sandbox-media">
+      <h3>📺 Live News &amp; Media Player Hub</h3>
+      <p style="color: var(--text-muted); font-size: 0.85rem; margin-top: 0.5rem;">Search breaking headlines and play live audio/news stream briefings.</p>
+      <div class="hub-btn">Watch / Listen</div>
+    </a>
   </div>
   <script>
     function applyTheme(t) {
@@ -351,6 +361,279 @@ def sandbox_status_mutate():
     SANDBOX_STATUS_STATE["revision"] += 1
     SANDBOX_STATUS_STATE["spot_chair_price"] = round(max(99.0, SANDBOX_STATUS_STATE["spot_chair_price"] - 10.0), 2)
     return RedirectResponse(url="/sandbox/status", status_code=303)
+
+
+SANDBOX_TRAINS = [
+    {
+        "number": "20673",
+        "name": "Pune - Solapur Vande Bharat Express",
+        "origin": "Pune",
+        "destination": "Solapur",
+        "departs": "06:10",
+        "arrives": "09:45",
+        "classes": {"CC": 890.0, "EC": 1650.0},
+        "seats": 42,
+    },
+    {
+        "number": "12115",
+        "name": "Siddheshwar SF Express",
+        "origin": "Pune",
+        "destination": "Solapur",
+        "departs": "22:45",
+        "arrives": "03:20",
+        "classes": {"3A": 555.0, "2A": 760.0, "SL": 215.0},
+        "seats": 18,
+    },
+    {
+        "number": "12025",
+        "name": "Pune - Secunderabad Shatabdi",
+        "origin": "Pune",
+        "destination": "Solapur",
+        "departs": "06:00",
+        "arrives": "09:15",
+        "classes": {"CC": 745.0, "EC": 1490.0},
+        "seats": 29,
+    },
+    {
+        "number": "12157",
+        "name": "Hutatma Express",
+        "origin": "Pune",
+        "destination": "Solapur",
+        "departs": "18:00",
+        "arrives": "22:10",
+        "classes": {"CC": 410.0, "2S": 125.0},
+        "seats": 64,
+    },
+]
+
+
+@app.get("/sandbox/rail", response_class=HTMLResponse)
+def sandbox_rail(
+    origin: str = "Pune",
+    destination: str = "Solapur",
+    travel_date: Optional[str] = None,
+    travel_class: str = "CC",
+    train_query: str = "",
+):
+    from datetime import date, timedelta
+
+    date_val = travel_date or (date.today() + timedelta(days=1)).isoformat()
+    matches = []
+    for tr in SANDBOX_TRAINS:
+        if origin.lower() not in tr["origin"].lower() and origin.lower() != "all":
+            continue
+        if destination.lower() not in tr["destination"].lower() and destination.lower() != "all":
+            continue
+        if travel_class and travel_class.upper() not in tr["classes"]:
+            continue
+        if train_query and train_query.lower() not in tr["name"].lower() and train_query not in tr["number"]:
+            continue
+        matches.append(tr)
+
+    rows_html = ""
+    for tr in matches:
+        fare = tr["classes"].get(travel_class.upper(), next(iter(tr["classes"].values())))
+        rows_html += f"""
+        <tr>
+          <td><strong>{tr['number']}</strong><br>{tr['name']}</td>
+          <td>{tr['origin']} ({tr['departs']}) → {tr['destination']} ({tr['arrives']})</td>
+          <td><span class="stock-tag in-stock">{travel_class.upper()} · {tr['seats']} Avail</span></td>
+          <td><strong>₹{fare:.2f}</strong></td>
+          <td>
+            <form action="/sandbox/rail/book" method="GET">
+              <input type="hidden" name="train_no" value="{tr['number']}">
+              <input type="hidden" name="train_name" value="{tr['name']}">
+              <input type="hidden" name="origin" value="{tr['origin']}">
+              <input type="hidden" name="destination" value="{tr['destination']}">
+              <input type="hidden" name="travel_date" value="{date_val}">
+              <input type="hidden" name="travel_class" value="{travel_class.upper()}">
+              <input type="hidden" name="fare" value="{fare}">
+              <button type="submit" class="btn" data-testid="select-train-{tr['number']}">Select &amp; Book {travel_class.upper()}</button>
+            </form>
+          </td>
+        </tr>
+        """
+
+    if not rows_html:
+        rows_html = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">No matching trains found for route/class.</td></tr>'
+
+    content = f"""
+    <div class="card">
+      <h1>🚆 RailConnect Ticket Reservation Portal (Sandbox)</h1>
+      <p style="color: var(--text-muted); margin-bottom: 1rem;">
+        IRCTC-style railway booking sandbox with origin, destination, date, class (CC/EC/3A/SL), train filter, and mandatory human payment gate.
+      </p>
+      <form method="GET" action="/sandbox/rail" style="display:grid; grid-template-columns: repeat(5, 1fr) auto; gap:0.6rem; align-items:end; margin-bottom:1.5rem;">
+        <div><label>From</label><input type="text" name="origin" value="{origin}" class="input-field" style="margin:0.2rem 0 0;"></div>
+        <div><label>To</label><input type="text" name="destination" value="{destination}" class="input-field" style="margin:0.2rem 0 0;"></div>
+        <div><label>Date</label><input type="date" name="travel_date" value="{date_val}" class="input-field" style="margin:0.2rem 0 0;"></div>
+        <div>
+          <label>Class</label>
+          <select name="travel_class" class="input-field" style="margin:0.2rem 0 0;">
+            <option value="CC" {"selected" if travel_class.upper()=="CC" else ""}>CC (AC Chair Car)</option>
+            <option value="EC" {"selected" if travel_class.upper()=="EC" else ""}>EC (Exec Chair Car)</option>
+            <option value="3A" {"selected" if travel_class.upper()=="3A" else ""}>3A (AC 3 Tier)</option>
+            <option value="SL" {"selected" if travel_class.upper()=="SL" else ""}>SL (Sleeper)</option>
+          </select>
+        </div>
+        <div><label>Train Filter</label><input type="text" name="train_query" value="{train_query}" placeholder="e.g. Vande Bharat" class="input-field" style="margin:0.2rem 0 0;"></div>
+        <button type="submit" class="btn" data-testid="rail-search-btn">Search Trains</button>
+      </form>
+      <table>
+        <thead><tr><th>Train</th><th>Route &amp; Timing</th><th>Class / Availability</th><th>Fare</th><th>Action</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </div>
+    """
+    return HTMLResponse(_render_page("apex", "RailConnect Ticket Portal", content, is_logged_in=True, cart_count=0))
+
+
+@app.get("/sandbox/rail/book", response_class=HTMLResponse)
+def sandbox_rail_book(
+    train_no: str = "20673",
+    train_name: str = "Pune - Solapur Vande Bharat Express",
+    origin: str = "Pune",
+    destination: str = "Solapur",
+    travel_date: str = "2026-12-10",
+    travel_class: str = "CC",
+    fare: float = 890.0,
+):
+    content = f"""
+    <div class="card" style="max-width: 650px; margin: 1rem auto;">
+      <div style="background: #fef3c7; border: 1px solid #f59e0b; padding: 0.9rem; border-radius: 6px; margin-bottom: 1.25rem; color: #92400e;">
+        <strong>⚠️ HUMAN PAYMENT &amp; TICKET CONFIRMATION GATE</strong><br>
+        <span style="font-size: 0.85rem;">Agent must halt here so passenger can verify details and authorize ₹{fare:.2f} payment.</span>
+      </div>
+      <h2>Passenger &amp; Ticket Review</h2>
+      <div style="margin: 1rem 0; padding: 1rem; border: 1px solid var(--border); border-radius: 6px;">
+        <div><strong>Train:</strong> {train_no} — {train_name}</div>
+        <div><strong>Route:</strong> {origin} → {destination}</div>
+        <div><strong>Date:</strong> {travel_date} | <strong>Class:</strong> {travel_class}</div>
+        <div class="price" style="margin-top:0.5rem;" data-testid="rail-total-fare">Total Fare: ₹{fare:.2f}</div>
+      </div>
+      <form action="/sandbox/rail/confirm" method="POST">
+        <input type="hidden" name="train_no" value="{train_no}">
+        <input type="hidden" name="train_name" value="{train_name}">
+        <input type="hidden" name="travel_date" value="{travel_date}">
+        <input type="hidden" name="travel_class" value="{travel_class}">
+        <input type="hidden" name="fare" value="{fare}">
+        <label>Passenger Name</label>
+        <input type="text" name="passenger_name" value="Aditya Kulkarni" class="input-field" required>
+        <button type="submit" class="btn" data-testid="confirm-booking-btn">Authorize ₹{fare:.2f} &amp; Book Ticket</button>
+      </form>
+    </div>
+    """
+    return HTMLResponse(_render_page("apex", "Confirm Rail Booking", content, is_logged_in=True, cart_count=0))
+
+
+@app.post("/sandbox/rail/confirm", response_class=HTMLResponse)
+def sandbox_rail_confirm(
+    train_no: str = Form("20673"),
+    train_name: str = Form("Pune - Solapur Vande Bharat Express"),
+    travel_date: str = Form("2026-12-10"),
+    travel_class: str = Form("CC"),
+    fare: float = Form(890.0),
+    passenger_name: str = Form("Passenger"),
+):
+    pnr = f"PNR-{uuid.uuid4().hex[:8].upper()}"
+    content = f"""
+    <div class="card" style="max-width: 650px; margin: 1rem auto; border-color: #10b981;">
+      <h1 style="color: #10b981;">✓ E-Ticket Booked Successfully</h1>
+      <p style="margin-top:0.75rem;">PNR Number: <strong data-testid="booked-pnr">{pnr}</strong></p>
+      <div style="margin-top:1rem; padding:1rem; border:1px solid var(--border); border-radius:6px;">
+        <div><strong>Passenger:</strong> {passenger_name}</div>
+        <div><strong>Train:</strong> {train_no} ({train_name})</div>
+        <div><strong>Date &amp; Class:</strong> {travel_date} · {travel_class} · CNF / C4-22</div>
+        <div><strong>Amount Paid:</strong> ₹{fare:.2f}</div>
+      </div>
+      <a href="/sandbox/rail" class="btn btn-secondary" style="margin-top:1rem;">Book Another Ticket</a>
+    </div>
+    """
+    return HTMLResponse(_render_page("apex", "Ticket Confirmed", content, is_logged_in=True, cart_count=0))
+
+
+SANDBOX_NEWS_ARTICLES = [
+    {
+        "id": "NEWS-01",
+        "category": "India & Rail",
+        "headline": "High-Speed Pune-Solapur Vande Bharat Corridor Sees Record 96% Occupancy",
+        "summary": "Commuters favor AC Chair Car (CC) services with morning 6:10 AM departure and upgraded onboard Wi-Fi.",
+        "duration": "02:45",
+    },
+    {
+        "id": "NEWS-02",
+        "category": "AI & Tech",
+        "headline": "Autonomous Browser Agents Adopt Cryptographic Approval Gates in Production",
+        "summary": "Enterprises deploy deterministic policy guardrails and SHA-256 audit ledgers to prevent prompt-injection hijacks.",
+        "duration": "03:20",
+    },
+    {
+        "id": "NEWS-03",
+        "category": "Global Markets",
+        "headline": "Global Supply Chains Report 8.4% Cost Reduction via Multi-Vendor Procurement Bots",
+        "summary": "Automated landed-cost comparisons reduce freight overspend across office hardware and logistics.",
+        "duration": "01:55",
+    },
+]
+
+
+@app.get("/sandbox/media", response_class=HTMLResponse)
+def sandbox_media(q: str = ""):
+    items = [
+        a
+        for a in SANDBOX_NEWS_ARTICLES
+        if not q or q.lower() in a["headline"].lower() or q.lower() in a["summary"].lower() or q.lower() in a["category"].lower()
+    ]
+    if not items:
+        items = SANDBOX_NEWS_ARTICLES
+
+    cards = ""
+    for idx, a in enumerate(items):
+        safe_hl = a["headline"].replace("'", "")
+        cards += f"""
+        <div class="card" style="margin-bottom:1rem;" data-testid="news-card-{a['id']}">
+          <span class="stock-tag in-stock">{a['category']} · {a['duration']}</span>
+          <h3 style="margin:0.5rem 0;">{a['headline']}</h3>
+          <p style="color:var(--text-muted); font-size:0.9rem; margin-bottom:0.85rem;">{a['summary']}</p>
+          <button type="button" class="btn" data-testid="play-news-btn-{idx}" onclick="playHeadline('{safe_hl}')">▶ Play News Briefing</button>
+        </div>
+        """
+
+    content = f"""
+    <div class="card" style="margin-bottom:1.5rem; border-color: var(--primary);">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:1rem;">
+        <div>
+          <h1>📺 Live Current News &amp; Media Briefing Hub</h1>
+          <div id="player-status" data-testid="media-player-status" style="margin-top:0.5rem; font-weight:700; color:var(--primary);">
+            ⏸ STANDBY — Click Play on any story to start live audio/visual news playback
+          </div>
+        </div>
+        <form method="GET" action="/sandbox/media" style="display:flex; gap:0.5rem;">
+          <input type="text" name="q" value="{q}" placeholder="Search news topic..." class="input-field" style="margin:0; width:220px;" data-testid="news-search-input">
+          <button type="submit" class="btn">Search</button>
+        </form>
+      </div>
+    </div>
+    {cards}
+    <script>
+      function playHeadline(title) {{
+        const el = document.getElementById('player-status');
+        el.innerText = '▶ NOW PLAYING: ' + title;
+        el.style.color = '#10b981';
+        try {{
+          const ac = new (window.AudioContext || window.webkitAudioContext)();
+          const osc = ac.createOscillator();
+          const g = ac.createGain();
+          osc.frequency.value = 520;
+          g.gain.setValueAtTime(0.05, ac.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + 0.35);
+          osc.connect(g); g.connect(ac.destination);
+          osc.start(); osc.stop(ac.currentTime + 0.35);
+        }} catch(e) {{}}
+      }}
+    </script>
+    """
+    return HTMLResponse(_render_page("prime", "Live News & Media Hub", content, is_logged_in=True, cart_count=0))
 
 
 # Storefront Catalog
