@@ -218,7 +218,14 @@ def tell_agent(args):
         policy.allow_domain(dom)
 
     store = PersistenceStore(Path(settings.audit_log_path).parent / "procureguard.db")
-    agent = DynamicBrowserAgent(settings, policy, audit, store=store)
+    agent = DynamicBrowserAgent(
+        settings,
+        policy,
+        audit,
+        store=store,
+        max_steps=args.max_steps,
+        max_retries=args.retries,
+    )
 
     print(f"\n🗣️ Planning natural-language instruction: '{args.instruction}'...")
 
@@ -291,6 +298,8 @@ def main():
     tell_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Mock suppliers base URL")
     tell_parser.add_argument("--allow-domain", action="append", default=[], help="Authorize extra domain(s)")
     tell_parser.add_argument("--auto-allow", action="store_true", help="Auto-whitelist domains in instruction")
+    tell_parser.add_argument("--max-steps", type=int, default=15, help="Max browser actions per instruction")
+    tell_parser.add_argument("--retries", type=int, default=2, help="Per-step transient DOM retries")
     tell_parser.add_argument("--headed", action="store_true", help="Run headed browser")
     tell_parser.set_defaults(func=tell_agent)
 
