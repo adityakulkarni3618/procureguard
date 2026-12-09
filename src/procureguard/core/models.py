@@ -12,6 +12,8 @@ class BrowserTaskMode(str, Enum):
     FORM_WORKFLOW = "FORM_WORKFLOW"
     SITE_AUDIT = "SITE_AUDIT"
     PAGE_WATCHER = "PAGE_WATCHER"
+    TRAVEL_BOOKING = "TRAVEL_BOOKING"
+    MEDIA_NEWS = "MEDIA_NEWS"
     DYNAMIC_COMMAND = "DYNAMIC_COMMAND"
 
 
@@ -139,6 +141,8 @@ class DynamicInstructionPlan(BaseModel):
     procurement_query: Optional[str] = None
     procurement_max_price: float = 300.0
     procurement_quantity: int = 1
+    travel_params: Dict[str, Any] = Field(default_factory=dict)
+    media_params: Dict[str, Any] = Field(default_factory=dict)
     actions: List[BrowserAction] = Field(default_factory=list)
 
 
@@ -146,6 +150,7 @@ class DynamicInstructionRequest(BaseModel):
     """Natural-language instruction submitted to the dynamic browser agent."""
     instruction: str = Field(min_length=2)
     base_url: str = Field(default="http://localhost:8000")
+    execution_target: str = Field(default="sandbox", description="'sandbox' (local portals) or 'live' (external web)")
     auto_allow_domain: bool = Field(default=False)
     strict_quarantine: bool = Field(default=True)
     headless: bool = Field(default=True)
