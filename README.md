@@ -51,11 +51,11 @@ playwright install chromium
 cp .env.example .env
 ```
 
-### 4. Run the Full Test Suite (Including Trap Pack & Universal Browser Modes)
+### 4. Run the Full Test Suite (Including Trap Pack & Dynamic Natural-Language Modes)
 ```bash
 pytest -v
 ```
-*Expected: 52 passed tests covering policy guardrails, SSRF protection, hash chain integrity, prompt injection hygiene, mock supplier flows, parallel procurement, Web Research, Form Auto-Fill, Security & QA Audits, Page Watcher diffs, SQLite persistence, scheduler ticks, and live dashboard telemetry.*
+*Expected: 58 passed tests covering policy guardrails, SSRF protection, hash chain integrity, prompt injection hygiene, mock supplier flows, dynamic natural-language instruction planning, Web Research, Form Auto-Fill, Security & QA Audits, Page Watcher diffs, SQLite persistence, and live dashboard telemetry.*
 
 ---
 
@@ -83,6 +83,10 @@ python -m procureguard.cli browse --mode research --url http://localhost:8000/sa
 python -m procureguard.cli browse --mode audit --url http://localhost:8000/sandbox/news
 python -m procureguard.cli browse --mode watch --url http://localhost:8000/sandbox/status
 python -m procureguard.cli browse --mode form --url http://localhost:8000/sandbox/portal --fields '{"vendor_name":"Acme","budget":"450"}'
+
+# Dynamic Natural-Language AI Prompt Mode ("Tell It Anything")
+python -m procureguard.cli tell "Open http://localhost:8000/apex/, search Desk, click Motorized Standing Desk 55-inch, and extract price"
+python -m procureguard.cli tell "Buy the cheapest chair under $300"
 ```
 
 ### Step 3: Watch Unattended Execution & Authorize (or Reject) Checkout
@@ -114,19 +118,20 @@ procureguard/
 │   └── procureguard/
 │       ├── approval/           # Cryptographic single-use token manager
 │       ├── audit/              # SHA-256 hash-chained immutable audit logger
-│       ├── browser/            # Procurement + Universal Browser Agent (Research, Forms, Audit, Watcher)
+│       ├── browser/            # Procurement, Universal & Dynamic Natural-Language Browser Agents
 │       ├── config/             # Typed Pydantic Settings & environment loader
-│       ├── core/               # Domain models (ProductListing, CartState, BrowserTaskRequest) & errors
-│       ├── monitoring/         # FastAPI Universal Monitor, 6-lang i18n, Light/Dark themes & SSE
+│       ├── core/               # Domain models (ProductListing, CartState, DynamicInstructionPlan) & errors
+│       ├── monitoring/         # FastAPI Dynamic & Universal Monitor, 6-lang i18n, Light/Dark themes & SSE
 │       ├── policy/             # Guardrails, SSRF & domain allowlist, Trap Pack sanitizer
 │       ├── scheduler/          # Async recurring watchlist procurement runner
 │       ├── storage/            # Zero-dependency SQLite persistence (runs, tasks, snapshots, watchlists)
 │       ├── suppliers/          # 3 mock supplier stores + 3 universal sandbox portals
-│       └── cli.py              # Unified CLI (serve, run, schedule, browse, verify-audit)
+│       └── cli.py              # Unified CLI (serve, run, schedule, browse, tell, verify-audit)
 ├── tests/
 │   ├── test_audit.py                  # Hash chain linking & tamper detection tests
 │   ├── test_config.py                 # Configuration loading & validation tests
 │   ├── test_dashboard.py              # Dashboard UI, i18n, tamper simulation & endpoints
+│   ├── test_dynamic_agent.py          # Natural-language planner, multi-step Playwright & approval gate tests
 │   ├── test_policy.py                 # Price limits, domain whitelist & sanitizer tests
 │   ├── test_storage_and_scheduler.py  # SQLite persistence & scheduler unit tests
 │   ├── test_suppliers.py              # Mock stores auth, cart & checkout tests
