@@ -12,6 +12,7 @@ class BrowserTaskMode(str, Enum):
     FORM_WORKFLOW = "FORM_WORKFLOW"
     SITE_AUDIT = "SITE_AUDIT"
     PAGE_WATCHER = "PAGE_WATCHER"
+    DYNAMIC_COMMAND = "DYNAMIC_COMMAND"
 
 
 class AgentState(str, Enum):
@@ -118,3 +119,31 @@ class BrowserTaskResult(BaseModel):
     traps_detected: List[str] = Field(default_factory=list)
     markdown_report: str = ""
     requires_human_approval: bool = False
+
+
+class BrowserAction(BaseModel):
+    """A single atomic Playwright browser instruction in a dynamic plan."""
+    action: str = Field(description="Action verb: goto, click, fill, select, search, scroll, wait, extract, screenshot")
+    target: Optional[str] = Field(default=None, description="URL, visible text, field identifier, or CSS selector")
+    value: Optional[str] = Field(default=None, description="Input value, search query, or direction")
+    requires_approval: bool = Field(default=False, description="True when action mutates external state/submits")
+
+
+class DynamicInstructionPlan(BaseModel):
+    """Structured plan derived from a natural-language user prompt."""
+    instruction: str
+    routed_mode: BrowserTaskMode
+    planner_source: str = Field(default="deterministic_nlu", description="deterministic_nlu or llm")
+    urls: List[str] = Field(default_factory=list)
+    procurement_query: Optional[str] = None
+    procurement_max_price: float = 300.0
+    procurement_quantity: int = 1
+    actions: List[BrowserAction] = Field(default_factory=list)
+
+
+class DynamicInstructionRequest(BaseModel):
+    """Natural-language instruction submitted to the dynamic browser agent."""
+    instruction: str = Field(min_length=2)
+    base_url: str = Field(default="http://localhost:8000")
+    auto_allow_domain: bool = Field(default=False)
+    strict_quarantine: bool = Field(default=True)
