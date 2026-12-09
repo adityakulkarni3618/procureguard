@@ -235,6 +235,7 @@ def tell_agent(args):
                 instruction=args.instruction,
                 base_url=args.suppliers_url,
                 auto_allow_domain=args.auto_allow,
+                execution_target="live" if args.live else "sandbox",
             )
             print(f"\n✅ Status: {res.status} (Mode: {res.mode.value})")
             if res.markdown_report:
@@ -298,6 +299,7 @@ def main():
     tell_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Mock suppliers base URL")
     tell_parser.add_argument("--allow-domain", action="append", default=[], help="Authorize extra domain(s)")
     tell_parser.add_argument("--auto-allow", action="store_true", help="Auto-whitelist domains in instruction")
+    tell_parser.add_argument("--live", action="store_true", help="Target live external websites instead of local sandboxes")
     tell_parser.add_argument("--max-steps", type=int, default=15, help="Max browser actions per instruction")
     tell_parser.add_argument("--retries", type=int, default=2, help="Per-step transient DOM retries")
     tell_parser.add_argument("--headed", action="store_true", help="Run headed browser")
