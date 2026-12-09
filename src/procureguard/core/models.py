@@ -119,6 +119,7 @@ class BrowserTaskResult(BaseModel):
     traps_detected: List[str] = Field(default_factory=list)
     markdown_report: str = ""
     requires_human_approval: bool = False
+    observed_elements: Dict[str, Any] = Field(default_factory=dict)
 
 
 class BrowserAction(BaseModel):
@@ -147,3 +148,6 @@ class DynamicInstructionRequest(BaseModel):
     base_url: str = Field(default="http://localhost:8000")
     auto_allow_domain: bool = Field(default=False)
     strict_quarantine: bool = Field(default=True)
+    headless: bool = Field(default=True)
+    max_steps: int = Field(default=15, ge=1, le=50)
+    max_retries: int = Field(default=2, ge=0, le=5)
