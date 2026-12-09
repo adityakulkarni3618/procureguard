@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from procureguard.approval.token_manager import ApprovalToken, TokenManager
 from procureguard.audit.chain import AuditLogger, AuditRecord, verify_records_chain
 from procureguard.browser.agent import ProcureGuardAgent
+from procureguard.browser.dynamic import DynamicBrowserAgent
 from procureguard.browser.universal import UniversalBrowserAgent
 from procureguard.config.settings import Settings
 from procureguard.core.exceptions import UnauthorizedVendorError
@@ -18,6 +19,7 @@ from procureguard.core.models import (
     AgentState,
     BrowserTaskMode,
     BrowserTaskRequest,
+    DynamicInstructionRequest,
     ProcurementRequest,
 )
 from procureguard.monitoring.i18n import TRANSLATIONS
@@ -72,7 +74,8 @@ class DashboardContext:
         self.policy = PolicyEngine(self.settings, self.audit)
         self.agent: Optional[ProcureGuardAgent] = None
         self.universal_agent: Optional[UniversalBrowserAgent] = None
-        self.active_approval_kind: Optional[str] = None  # "PROCUREMENT" | "FORM"
+        self.dynamic_agent: Optional[DynamicBrowserAgent] = None
+        self.active_approval_kind: Optional[str] = None  # "PROCUREMENT" | "FORM" | "DYNAMIC"
         self.last_screenshot_source: str = "procurement"
         self.token_manager = TokenManager()
         self.sse_subscribers: List[asyncio.Queue] = []
@@ -115,6 +118,8 @@ class DashboardContext:
         if self.agent and self.agent.state in busy_states:
             return True
         if self.universal_agent and self.universal_agent.state in busy_states:
+            return True
+        if self.dynamic_agent and self.dynamic_agent.state in busy_states:
             return True
         return False
 
@@ -408,15 +413,38 @@ def index():
         <h2 id="t-run-controller">Universal Browser Command Center</h2>
 
         <div class="mode-tabs" id="mode-tabs">
-          <button class="mode-tab active" onclick="switchMode('PROCUREMENT', this)">🛒 Procurement</button>
+          <button class="mode-tab active" onclick="switchMode('DYNAMIC', this)">🗣️ Dynamic Prompt</button>
+          <button class="mode-tab" onclick="switchMode('PROCUREMENT', this)">🛒 Procurement</button>
           <button class="mode-tab" onclick="switchMode('RESEARCH', this)">🔍 Web Research</button>
           <button class="mode-tab" onclick="switchMode('FORM_WORKFLOW', this)">📝 Form Auto-Fill</button>
           <button class="mode-tab" onclick="switchMode('SITE_AUDIT', this)">🛡️ Security & QA Audit</button>
           <button class="mode-tab" onclick="switchMode('PAGE_WATCHER', this)">👁️ Page Watcher</button>
         </div>
 
+        <!-- Mode 0: Dynamic Natural-Language Prompt ("Tell Agent Anything") -->
+        <div id="pane-DYNAMIC" class="mode-pane active">
+          <p style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.55rem;">
+            Tell the browser agent what to do in plain English (navigate, search, click, fill forms, audit, watch prices, or compare stores &amp; buy). Irreversible actions always pause for your sign-off.
+          </p>
+          <div style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-bottom:0.6rem;">
+            <button class="chip" onclick="setDynamicPrompt('Buy the cheapest chair under $300')">🛒 Buy cheapest chair &lt;$300</button>
+            <button class="chip" onclick="setDynamicPrompt('Open http://localhost:{suppliers_port}/apex/, search Desk, click Motorized Standing Desk 55-inch, and extract price')">🔎 Search &amp; Click Product</button>
+            <button class="chip" onclick="setDynamicPrompt('Open http://localhost:{suppliers_port}/sandbox/portal, fill vendor_name=Nova AI, budget=480, notes=Automated setup, click Submit Onboarding Request')">📝 Fill Form &amp; Hold Gate</button>
+            <button class="chip" onclick="setDynamicPrompt('Visit http://localhost:{suppliers_port}/sandbox/status, click Simulate Live Price Drop, and extract prices')">⚡ Click &amp; Extract Price</button>
+            <button class="chip" onclick="setDynamicPrompt('Audit http://localhost:{suppliers_port}/sandbox/news for security traps')">🛡️ Security Audit</button>
+          </div>
+          <textarea id="dynamic-instruction-input" rows="2" class="input-field" placeholder="e.g. Open http://localhost:{suppliers_port}/apex/, search Chair, extract prices..." style="margin-bottom:0.55rem;">Open http://localhost:{suppliers_port}/apex/, search Desk, click Motorized Standing Desk 55-inch, and extract price</textarea>
+          <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
+            <button onclick="dispatchDynamic()" class="btn" data-testid="dispatch-dynamic-btn">🗣️ Execute Prompt</button>
+            <button onclick="previewDynamicPlan()" class="btn btn-secondary btn-sm">🧭 Preview Action Plan</button>
+            <label style="font-size:0.78rem; display:flex; align-items:center; gap:0.35rem; cursor:pointer;">
+              <input type="checkbox" id="dynamic-auto-allow" checked> Auto-Allow Domain
+            </label>
+          </div>
+        </div>
+
         <!-- Mode 1: Multi-Store Procurement -->
-        <div id="pane-PROCUREMENT" class="mode-pane active">
+        <div id="pane-PROCUREMENT" class="mode-pane">
           <div style="display: flex; gap: 0.4rem; flex-wrap: wrap; margin-bottom: 0.7rem;">
             <button class="chip" onclick="setPreset('Chair', 300)">🪑 Chair</button>
             <button class="chip" onclick="setPreset('Desk', 350)">🖥️ Desk</button>
@@ -722,6 +750,7 @@ def index():
       if (pane) pane.classList.add("active");
     }}
 
+    function setDynamicPrompt(txt) {{ document.getElementById("dynamic-instruction-input").value = txt; }}
     function setPreset(query, price) {{
       document.getElementById("query-input").value = query;
       document.getElementById("price-input").value = price;
@@ -862,8 +891,15 @@ def index():
       logMessage(`${{data.event_type}} (${{data.actor}}) - ${{JSON.stringify(data.payload || {{}})}}`);
       refreshViewport();
 
-      if (data.event_type === "BROWSER_NAVIGATE" || data.event_type === "RESEARCH_START" || data.event_type === "SITE_AUDIT_START" || data.event_type === "FORM_WORKFLOW_START") setBadge("NAVIGATING");
-      if (data.event_type === "LISTINGS_EXTRACTED") setBadge("EVALUATING");
+      if (data.event_type === "BROWSER_NAVIGATE" || data.event_type === "RESEARCH_START" || data.event_type === "SITE_AUDIT_START" || data.event_type === "FORM_WORKFLOW_START" || data.event_type === "DYNAMIC_PLAN_CREATED" || data.event_type === "DYNAMIC_STEP_GOTO") setBadge("NAVIGATING");
+      if (data.event_type === "LISTINGS_EXTRACTED" || data.event_type === "DYNAMIC_STEP_EXTRACT") setBadge("EVALUATING");
+      if (data.event_type === "DYNAMIC_STEP_SEARCH" || data.event_type === "DYNAMIC_STEP_FILL" || data.event_type === "DYNAMIC_STEP_CLICK") setBadge("EXTRACTING");
+      if (data.event_type === "DYNAMIC_ACTION_WAITING_APPROVAL") {{
+        document.getElementById("approval-amount").innerText = `Dynamic Action Gate: ${{data.payload.resolved_text}}`;
+        document.getElementById("approval-vendor").innerText = `Target URL: ${{data.payload.url}}`;
+        document.getElementById("approval-sku").innerText = `Paused before risky click/submit`;
+        setBadge("WAITING_FOR_HUMAN_APPROVAL");
+      }}
       if (data.event_type === "EVALUATION_MATRIX") {{
         renderMatrix(data.payload.matrix || []);
         document.getElementById("kpi-savings-val").innerText = `$${{Number(data.payload.savings || 0).toFixed(2)}}`;
@@ -894,12 +930,48 @@ def index():
         if (!data.payload.requires_human_approval) setBadge("COMPLETED");
       }}
       if (data.event_type === "KILL_SWITCH_TRIGGERED") setBadge("KILLED");
-      if (data.event_type === "ORDER_REJECTED" || data.event_type === "FORM_REJECTED") setBadge("REJECTED");
-      if (data.event_type === "ORDER_FINALIZED" || data.event_type === "FORM_SUBMITTED") setBadge("COMPLETED");
+      if (data.event_type === "ORDER_REJECTED" || data.event_type === "FORM_REJECTED" || data.event_type === "DYNAMIC_ACTION_REJECTED") setBadge("REJECTED");
+      if (data.event_type === "ORDER_FINALIZED" || data.event_type === "FORM_SUBMITTED" || data.event_type === "DYNAMIC_EXECUTION_COMPLETED") setBadge("COMPLETED");
       if (data.event_type === "INJECTION_DETECTED") fetchQuarantine();
       fetchAudit();
       fetchRuns();
     }});
+
+    async function dispatchDynamic() {{
+      const instruction = document.getElementById("dynamic-instruction-input").value.trim();
+      const autoAllow = document.getElementById("dynamic-auto-allow").checked;
+      if (!instruction) return;
+      document.getElementById("telemetry-target").innerText = instruction.slice(0, 60);
+      setBadge("NAVIGATING");
+      logMessage(`Planning & executing prompt: '${{instruction}}'`, "var(--primary)");
+
+      const res = await fetch("/api/instruct", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ instruction, auto_allow_domain: autoAllow, strict_quarantine: true }})
+      }});
+      const data = await res.json();
+      if (!res.ok) {{
+        logMessage(`Instruction Error: ${{data.detail || JSON.stringify(data)}}`, "var(--danger)");
+        setBadge("IDLE");
+        return;
+      }}
+      logMessage(`Dynamic plan dispatched (${{data.plan.routed_mode}}, ${{data.plan.actions.length}} steps)`, "var(--success)");
+      fetchDomains();
+    }}
+
+    async function previewDynamicPlan() {{
+      const instruction = document.getElementById("dynamic-instruction-input").value.trim();
+      if (!instruction) return;
+      const res = await fetch("/api/instruct/plan", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ instruction }})
+      }});
+      const data = await res.json();
+      lastReportText = JSON.stringify(data, null, 2);
+      document.getElementById("universal-report-box").innerText = lastReportText;
+    }}
 
     async function dispatchRun() {{
       const q = document.getElementById("query-input").value;
@@ -1164,13 +1236,103 @@ def get_translations():
 
 @dashboard_app.get("/api/screenshot")
 def get_screenshot():
+    if ctx.last_screenshot_source == "dynamic" and ctx.dynamic_agent and ctx.dynamic_agent.latest_screenshot:
+        return Response(content=ctx.dynamic_agent.latest_screenshot, media_type="image/jpeg")
     if ctx.last_screenshot_source == "universal" and ctx.universal_agent and ctx.universal_agent.latest_screenshot:
         return Response(content=ctx.universal_agent.latest_screenshot, media_type="image/jpeg")
     if ctx.agent and ctx.agent.latest_screenshot:
         return Response(content=ctx.agent.latest_screenshot, media_type="image/jpeg")
     if ctx.universal_agent and ctx.universal_agent.latest_screenshot:
         return Response(content=ctx.universal_agent.latest_screenshot, media_type="image/jpeg")
+    if ctx.dynamic_agent and ctx.dynamic_agent.latest_screenshot:
+        return Response(content=ctx.dynamic_agent.latest_screenshot, media_type="image/jpeg")
     return Response(content=PLACEHOLDER_VIEWPORT_SVG, media_type="image/svg+xml")
+
+
+@dashboard_app.post("/api/instruct/plan")
+async def preview_dynamic_instruction_plan(payload: DynamicInstructionRequest):
+    """Preview the structured BrowserAction plan for a natural-language prompt without executing."""
+    temp_agent = DynamicBrowserAgent(ctx.settings, ctx.policy, ctx.audit, store=ctx.store)
+    try:
+        plan = await temp_agent.plan(payload.instruction)
+        return plan.model_dump()
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@dashboard_app.post("/api/instruct")
+async def execute_dynamic_instruction(payload: DynamicInstructionRequest):
+    """Plan and execute an arbitrary natural-language instruction via DynamicBrowserAgent."""
+    ctx.is_killed = False
+    ctx.last_screenshot_source = "dynamic"
+    ctx.pending_approval_token = None
+    ctx.pending_token_record = None
+    ctx.hook_audit_sse()
+
+    run_policy = PolicyEngine(ctx.settings, ctx.audit)
+    run_policy.quarantined_items = list(ctx.policy.quarantined_items)
+    ctx.policy = run_policy
+
+    ctx.dynamic_agent = DynamicBrowserAgent(ctx.settings, ctx.policy, ctx.audit, store=ctx.store)
+    try:
+        plan = await ctx.dynamic_agent.plan(payload.instruction)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    if payload.auto_allow_domain:
+        try:
+            for u in plan.urls:
+                ctx.policy.allow_domain(u)
+            for act in plan.actions:
+                if act.action == "goto" and act.target:
+                    ctx.policy.allow_domain(act.target)
+            ctx.settings = ctx.policy.settings
+        except UnauthorizedVendorError as e:
+            raise HTTPException(status_code=403, detail=str(e))
+
+    target_suppliers_url = f"http://localhost:{ctx.settings.mock_suppliers_port}"
+
+    async def _worker():
+        try:
+            result = await ctx.dynamic_agent.execute_instruction(
+                instruction=payload.instruction,
+                base_url=target_suppliers_url,
+                auto_allow_domain=payload.auto_allow_domain,
+                strict_quarantine=payload.strict_quarantine,
+            )
+            if result.mode == BrowserTaskMode.PROCUREMENT and ctx.dynamic_agent.sub_procurement_agent:
+                sub = ctx.dynamic_agent.sub_procurement_agent
+                ctx.agent = sub
+                ctx.active_approval_kind = "PROCUREMENT"
+                if sub.winning_offer:
+                    token_rec = ctx.token_manager.issue_token(
+                        sub.winning_offer.vendor_name, sub.winning_offer.total_landed_cost
+                    )
+                    ctx.pending_approval_token = token_rec.token
+                    ctx.pending_token_record = token_rec
+                    ctx.broadcast(
+                        "agent_event",
+                        {
+                            "event_type": "TOKEN_ISSUED",
+                            "actor": "token_manager",
+                            "payload": {
+                                "token_prefix": token_rec.token[:12] + "...",
+                                "expires_at": token_rec.expires_at.isoformat(),
+                            },
+                        },
+                    )
+            elif result.requires_human_approval:
+                ctx.active_approval_kind = "DYNAMIC"
+
+            ctx.broadcast(
+                "agent_event",
+                {"event_type": "UNIVERSAL_TASK_RESULT", "actor": "agent", "payload": result.model_dump()},
+            )
+        except Exception as e:
+            ctx.broadcast("agent_event", {"event_type": "ERROR", "actor": "system", "payload": {"error": str(e)}})
+
+    asyncio.create_task(_worker())
+    return {"status": "DISPATCHED", "plan": plan.model_dump()}
 
 
 @dashboard_app.get("/api/domains")
@@ -1308,6 +1470,16 @@ async def dispatch_agent_run(payload: DispatchPayload):
 @dashboard_app.post("/api/approve")
 async def approve_checkout():
     if (
+        ctx.active_approval_kind == "DYNAMIC"
+        and ctx.dynamic_agent
+        and ctx.dynamic_agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+    ):
+        res = await ctx.dynamic_agent.approve_pending_and_resume()
+        ctx.active_approval_kind = None
+        ctx.broadcast("agent_event", {"event_type": "UNIVERSAL_TASK_RESULT", "actor": "agent", "payload": res.model_dump()})
+        return {"status": "APPROVED", "result": res.model_dump()}
+
+    if (
         ctx.active_approval_kind == "FORM"
         and ctx.universal_agent
         and ctx.universal_agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
@@ -1335,6 +1507,15 @@ async def approve_checkout():
 @dashboard_app.post("/api/reject")
 async def reject_checkout(payload: Optional[RejectPayload] = None):
     reason = payload.reason if payload else "Rejected by human operator"
+    if (
+        ctx.active_approval_kind == "DYNAMIC"
+        and ctx.dynamic_agent
+        and ctx.dynamic_agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+    ):
+        res = await ctx.dynamic_agent.reject_pending(reason=reason)
+        ctx.active_approval_kind = None
+        return {"status": "REJECTED", "result": res}
+
     if (
         ctx.active_approval_kind == "FORM"
         and ctx.universal_agent
@@ -1366,6 +1547,8 @@ async def emergency_kill():
         await ctx.agent.kill(reason="Triggered via Live Monitoring Dashboard")
     if ctx.universal_agent:
         await ctx.universal_agent.kill(reason="Triggered via Live Monitoring Dashboard")
+    if ctx.dynamic_agent:
+        await ctx.dynamic_agent.kill(reason="Triggered via Live Monitoring Dashboard")
     if ctx.active_run_id is not None:
         ctx.store.update_run(run_id=ctx.active_run_id, status="KILLED")
     ctx.broadcast("agent_event", {"event_type": "KILL_SWITCH_TRIGGERED", "actor": "human_operator", "payload": {}})
@@ -1457,14 +1640,16 @@ async def toggle_scheduler():
 @dashboard_app.get("/api/status")
 def get_status():
     state = "IDLE"
-    if ctx.universal_agent and ctx.last_screenshot_source == "universal":
+    if ctx.dynamic_agent and ctx.last_screenshot_source == "dynamic":
+        state = str(ctx.dynamic_agent.state.value)
+    elif ctx.universal_agent and ctx.last_screenshot_source == "universal":
         state = str(ctx.universal_agent.state.value)
     elif ctx.agent:
         state = str(ctx.agent.state.value)
     return {
         "state": state,
         "is_killed": ctx.is_killed,
-        "pending_approval": ctx.pending_approval_token is not None or ctx.active_approval_kind == "FORM",
+        "pending_approval": ctx.pending_approval_token is not None or ctx.active_approval_kind in ("FORM", "DYNAMIC"),
         "approval_kind": ctx.active_approval_kind,
         "scheduler_enabled": ctx.scheduler.enabled,
         "token_prefix": (ctx.pending_token_record.token[:12] + "...") if ctx.pending_token_record else None,
