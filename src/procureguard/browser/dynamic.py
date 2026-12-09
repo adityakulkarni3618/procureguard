@@ -1,11 +1,13 @@
-"""Dynamic Natural-Language Browser Planner & Action Executor for ProcureGuard."""
+"""Dynamic Natural-Language Browser Planner, Live DOM Observer, and Resilient Executor."""
 
 import asyncio
+from difflib import SequenceMatcher
 import hashlib
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import time
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, TypeVar
 import httpx
 from playwright.async_api import Page
 
@@ -14,7 +16,7 @@ from procureguard.browser.agent import ProcureGuardAgent
 from procureguard.browser.controller import BrowserController
 from procureguard.browser.universal import PRICE_PATTERN, UniversalBrowserAgent
 from procureguard.config.settings import Settings
-from procureguard.core.exceptions import AgentKilledError, ProcureGuardError
+from procureguard.core.exceptions import AgentKilledError, PolicyViolationError, ProcureGuardError
 from procureguard.core.models import (
     AgentState,
     BrowserAction,
@@ -27,10 +29,20 @@ from procureguard.policy.engine import PolicyEngine
 from procureguard.policy.sanitizer import sanitize_text
 from procureguard.storage.store import PersistenceStore
 
+T = TypeVar("T")
+
 URL_REGEX = re.compile(r"https?://[^\s,;\"'<>]+")
+BARE_DOMAIN_REGEX = re.compile(
+    r"\b((?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|edu|gov|co|local)(?:/[^\s,;\"'<>]*)?)\b",
+    re.I,
+)
 PRICE_CAP_REGEX = re.compile(r"(?:under|below|max|less\s+than|budget|up\s+to|<=?)\s*\$?\s*(\d+(?:\.\d{1,2})?)", re.I)
 QTY_REGEX = re.compile(r"\b(\d+)\s+(?:units?|items?|pcs?|pieces?|chairs?|desks?|keyboards?|reams?)\b", re.I)
 KV_REGEX = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s,;]+))")
+LOGIN_REGEX = re.compile(
+    r"\b(?:log\s*in|sign\s*in)\s+(?:as|with)?\s*(?:user(?:name)?\s*=?\s*)?([A-Za-z0-9_.@-]+)\s*(?:/|and\s+(?:password\s*=?\s*)?|with\s+(?:password\s*=?\s*)?|password\s*=?\s*)\s*([^\s,;]+)",
+    re.I,
+)
 RISKY_ACTION_PATTERN = re.compile(
     r"\b(?:submit|place\s+order|pay|checkout|confirm\s+order|delete|remove\s+account|purchase|buy\s+now)\b",
     re.I,
@@ -44,9 +56,27 @@ def _strip_quotes(val: str) -> str:
     return val.strip(" ,.")
 
 
+def _clean_url(raw: str) -> str:
+    return raw.rstrip(".,;:!?)")
+
+
+def _similarity(a: str, b: str) -> float:
+    al, bl = a.strip().lower(), b.strip().lower()
+    if not al or not bl:
+        return 0.0
+    if al == bl:
+        return 1.0
+    if al in bl or bl in al:
+        return 0.88
+    tokens_a = set(re.findall(r"[a-z0-9]+", al))
+    tokens_b = set(re.findall(r"[a-z0-9]+", bl))
+    token_overlap = (len(tokens_a & tokens_b) / len(tokens_a)) if tokens_a else 0.0
+    seq = SequenceMatcher(None, al, bl).ratio()
+    return max(seq, token_overlap * 0.85)
+
+
 def _split_clauses(text: str) -> List[str]:
     """Split a natural-language instruction into ordered action clauses without breaking key=value strings."""
-    # Protect quoted values temporarily
     placeholders: Dict[str, str] = {}
 
     def _mask(match: re.Match) -> str:
@@ -55,8 +85,10 @@ def _split_clauses(text: str) -> List[str]:
         return key
 
     masked = re.sub(r"'[^']*'|\"[^\"]*\"", _mask, text)
-    # Split on ';', ', then ', ' then ', ', ' before action verbs, or ', and ' / ' and ' before action verbs
-    verb_lookahead = r"(?:open|go\s+to|visit|navigate|search|find|fill|enter|type|set|select|choose|click|press|submit|scroll|wait|extract|get|read|summarize|take|capture|check|audit|watch)"
+    verb_lookahead = (
+        r"(?:open|go\s+to|visit|navigate|browse|load|search|find|fill|enter|type|set|select|choose|"
+        r"click|press|tap|submit|scroll|wait|extract|get|read|summarize|show|list|take|capture|check|audit|watch|log\s*in|sign\s*in)"
+    )
     parts = re.split(
         rf"\s*(?:;|,?\s*\bthen\b\s+|,\s+(?={verb_lookahead}\b)|,?\s+\band\b\s+(?={verb_lookahead}\b))\s*",
         masked,
@@ -73,12 +105,30 @@ def _split_clauses(text: str) -> List[str]:
     return restored
 
 
-def _clean_url(raw: str) -> str:
-    return raw.rstrip(".,;:!?)")
+def _resolve_shortcut_url(clause: str, base_url: str) -> Optional[str]:
+    """Resolve friendly shorthand names (apex, bolt, prime, portal, news, status) or bare domains into full URLs."""
+    base = base_url.rstrip("/")
+    shortcut_map = {
+        r"\b(?:apex(?:\s+office|\s+store)?)\b": f"{base}/apex/",
+        r"\b(?:bolt(?:\s+supply|\s+store)?)\b": f"{base}/bolt/",
+        r"\b(?:prime(?:\s+quarters|\s+store)?)\b": f"{base}/prime/",
+        r"\b(?:vendor\s+portal|onboarding\s+portal|onboarding\s+form|portal)\b": f"{base}/sandbox/portal",
+        r"\b(?:market\s+intel|market\s+feed|news\s+feed|sandbox\s+news)\b": f"{base}/sandbox/news",
+        r"\b(?:status\s+board|price\s+board|spot\s+monitor|sandbox\s+status)\b": f"{base}/sandbox/status",
+        r"\b(?:supplier\s+hub|all\s+stores|sandbox)\b": f"{base}/",
+    }
+    for pat, url in shortcut_map.items():
+        if re.search(pat, clause, re.I):
+            return url
+
+    bare = BARE_DOMAIN_REGEX.search(clause)
+    if bare:
+        return f"https://{_clean_url(bare.group(1))}"
+    return None
 
 
 class DynamicBrowserAgent:
-    """Plans and executes arbitrary natural-language browser instructions safely."""
+    """Plans, observes live DOM elements, and executes arbitrary natural-language instructions reliably."""
 
     def __init__(
         self,
@@ -86,11 +136,15 @@ class DynamicBrowserAgent:
         policy_engine: PolicyEngine,
         audit_logger: AuditLogger,
         store: Optional[PersistenceStore] = None,
+        max_steps: int = 15,
+        max_retries: int = 2,
     ):
         self.settings = settings
         self.policy = policy_engine
         self.audit = audit_logger
         self.store = store
+        self.max_steps = max_steps
+        self.max_retries = max_retries
         self.controller = BrowserController(settings)
 
         self.state: AgentState = AgentState.IDLE
@@ -101,6 +155,7 @@ class DynamicBrowserAgent:
         self.pending_action: Optional[BrowserAction] = None
         self.remaining_actions: List[BrowserAction] = []
         self.executed_steps: List[Dict[str, Any]] = []
+        self.last_observed_elements: Dict[str, Any] = {}
         self.sub_procurement_agent: Optional[ProcureGuardAgent] = None
         self.sub_universal_agent: Optional[UniversalBrowserAgent] = None
         self._killed: bool = False
@@ -125,16 +180,93 @@ class DynamicBrowserAgent:
             await self.sub_universal_agent.kill(reason=reason)
         await self.controller.close()
 
-    async def _try_llm_plan(self, instruction: str) -> Optional[DynamicInstructionPlan]:
+    async def _retry_op(self, fn: Callable[[], Awaitable[T]]) -> T:
+        """Execute an async browser step with deterministic retry backoff on transient DOM failures."""
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            self._assert_not_killed()
+            try:
+                return await fn()
+            except (AgentKilledError, PolicyViolationError):
+                raise
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    await asyncio.sleep(0.25 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
+
+    async def observe_dom(self, page: Page) -> Dict[str, Any]:
+        """Inspect live visible interactive controls (buttons, links, inputs) on the active page."""
+        observed = await page.evaluate(
+            """() => {
+                const isVisible = (el) => {
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    const rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                };
+                const buttons = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], [role="button"]'))
+                    .filter(isVisible)
+                    .map(el => ({
+                        text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim(),
+                        testid: el.getAttribute('data-testid') || '',
+                        type: el.getAttribute('type') || '',
+                        name: el.getAttribute('name') || '',
+                    }))
+                    .filter(b => b.text || b.testid)
+                    .slice(0, 25);
+
+                const links = Array.from(document.querySelectorAll('a[href]'))
+                    .filter(isVisible)
+                    .map(a => ({
+                        text: (a.innerText || a.getAttribute('aria-label') || '').trim(),
+                        href: a.href,
+                        testid: a.getAttribute('data-testid') || '',
+                    }))
+                    .filter(l => l.text)
+                    .slice(0, 30);
+
+                const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select'))
+                    .filter(isVisible)
+                    .map(el => {
+                        let labelText = '';
+                        if (el.id) {
+                            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+                            if (lbl) labelText = lbl.innerText.trim();
+                        }
+                        if (!labelText && el.closest('label')) {
+                            labelText = el.closest('label').innerText.trim();
+                        }
+                        return {
+                            tag: el.tagName.toLowerCase(),
+                            type: el.getAttribute('type') || 'text',
+                            name: el.getAttribute('name') || '',
+                            id: el.id || '',
+                            placeholder: el.getAttribute('placeholder') || '',
+                            label: labelText,
+                            testid: el.getAttribute('data-testid') || '',
+                        };
+                    })
+                    .slice(0, 25);
+
+                return { url: window.location.href, title: document.title || '', buttons, links, inputs };
+            }"""
+        )
+        self.last_observed_elements = observed
+        return observed
+
+    async def _try_llm_plan(self, instruction: str, base_url: str = "http://localhost:8000") -> Optional[DynamicInstructionPlan]:
         """Optional LLM planner when OPENAI_API_KEY / PROCUREGUARD_LLM_API_KEY is configured."""
         api_key = os.getenv("PROCUREGUARD_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
         if not api_key:
             return None
 
-        base_url = os.getenv("PROCUREGUARD_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        llm_base = os.getenv("PROCUREGUARD_LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         model = os.getenv("PROCUREGUARD_LLM_MODEL", "gpt-4o-mini")
         system_prompt = (
-            "You are a browser automation planner. Convert the user's request into strict JSON matching: "
+            f"You are a safe browser automation planner. Local mock shortcuts base URL is {base_url}. "
+            "Convert the user request into strict JSON matching: "
             '{"routed_mode":"DYNAMIC_COMMAND|PROCUREMENT|RESEARCH|SITE_AUDIT|PAGE_WATCHER",'
             '"urls":["..."],"procurement_query":"...","procurement_max_price":300.0,'
             '"actions":[{"action":"goto|click|fill|select|search|scroll|wait|extract|screenshot",'
@@ -144,7 +276,7 @@ class DynamicBrowserAgent:
         try:
             async with httpx.AsyncClient(timeout=12.0) as client:
                 resp = await client.post(
-                    f"{base_url}/chat/completions",
+                    f"{llm_base}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}"},
                     json={
                         "model": model,
@@ -167,38 +299,41 @@ class DynamicBrowserAgent:
                     urls=parsed.get("urls", []),
                     procurement_query=parsed.get("procurement_query"),
                     procurement_max_price=float(parsed.get("procurement_max_price", 300.0)),
-                    actions=[BrowserAction(**a) for a in parsed.get("actions", [])],
+                    actions=[BrowserAction(**a) for a in parsed.get("actions", [])[: self.max_steps]],
                 )
         except Exception:
             return None
 
-    def plan_deterministic(self, instruction: str) -> DynamicInstructionPlan:
-        """Deterministically parse natural language into a structured browser execution plan."""
+    def plan_deterministic(self, instruction: str, base_url: str = "http://localhost:8000") -> DynamicInstructionPlan:
+        """Deterministically parse natural language (including shorthand store/sandbox names) into a safe action plan."""
         text = instruction.strip()
         lower = text.lower()
-        urls = [_clean_url(u) for u in URL_REGEX.findall(text)]
+        explicit_urls = [_clean_url(u) for u in URL_REGEX.findall(text)]
 
-        # 1. Procurement intent (no explicit URLs, clear shopping/buying intent)
+        # 1. Procurement intent (no explicit URLs or store-specific shopping without nav verbs)
+        has_nav_verb = bool(re.search(r"\b(?:open|go\s+to|visit|navigate|browse|load)\b", lower))
         is_shopping = any(
             kw in lower
-            for kw in ("buy", "cheapest", "best offer", "compare stores", "shop", "procure", "purchase", "order ")
+            for kw in ("buy", "cheapest", "best offer", "compare", "shop", "procure", "purchase", "order ")
         )
-        if not urls and is_shopping:
+        if not explicit_urls and not has_nav_verb and is_shopping:
             price_match = PRICE_CAP_REGEX.search(text)
             max_price = float(price_match.group(1)) if price_match else 350.0
             qty_match = QTY_REGEX.search(text)
             qty = int(qty_match.group(1)) if qty_match else 1
 
-            # Extract product keyword cleanly
             q = re.sub(PRICE_CAP_REGEX, "", text)
             q = re.sub(
-                r"\b(?:find|and|buy|the|cheapest|best|offer|compare|stores|for|a|an|me|please|procure|purchase|shop|under|below|with|budget|order)\b",
+                r"\b(?:find|and|buy|get|the|cheapest|best|offer|offers|compare|all|stores|across|for|a|an|me|please|procure|purchase|shop|under|below|with|budget|order)\b",
                 " ",
                 q,
                 flags=re.I,
             )
             q = re.sub(r"\$\d+(?:\.\d{1,2})?", "", q)
+            q = re.sub(r"\b\d+\b", "", q)
             q = re.sub(r"\s+", " ", q).strip(" .,!?")
+            if q.endswith("s") and len(q) > 3 and q.lower() in ("chairs", "desks", "keyboards", "reams"):
+                q = q[:-1]
             if not q:
                 q = "Chair"
             return DynamicInstructionPlan(
@@ -210,34 +345,39 @@ class DynamicBrowserAgent:
                 procurement_quantity=qty,
             )
 
-        # 2. Explicit multi-step clauses or specialized single-URL modes
+        # 2. Split into clauses & resolve shorthand URLs
         clauses = _split_clauses(text)
+        shortcut_url = _resolve_shortcut_url(text, base_url=base_url)
+        all_urls = list(explicit_urls)
+        if not all_urls and shortcut_url:
+            all_urls = [shortcut_url]
+
         has_dom_verbs = any(
-            re.search(r"\b(?:click|press|fill|enter|type|set|select|search|scroll|submit)\b", c, re.I)
+            re.search(r"\b(?:click|press|tap|fill|enter|type|set|select|search|scroll|submit|log\s*in|sign\s*in)\b", c, re.I)
             for c in clauses
         )
 
-        if urls and not has_dom_verbs:
+        if all_urls and not has_dom_verbs:
             if any(w in lower for w in ("audit", "security", "vulnerability", "broken", "qa", "score")):
                 return DynamicInstructionPlan(
                     instruction=instruction,
                     routed_mode=BrowserTaskMode.SITE_AUDIT,
                     planner_source="deterministic_nlu",
-                    urls=urls,
+                    urls=all_urls,
                 )
             if any(w in lower for w in ("watch", "monitor", "diff", "track changes", "price drop")):
                 return DynamicInstructionPlan(
                     instruction=instruction,
                     routed_mode=BrowserTaskMode.PAGE_WATCHER,
                     planner_source="deterministic_nlu",
-                    urls=urls,
+                    urls=all_urls,
                 )
             if any(w in lower for w in ("research", "summarize", "crawl", "scrape")):
                 return DynamicInstructionPlan(
                     instruction=instruction,
                     routed_mode=BrowserTaskMode.RESEARCH,
                     planner_source="deterministic_nlu",
-                    urls=urls,
+                    urls=all_urls,
                 )
 
         # 3. Compile atomic Playwright BrowserAction plan
@@ -248,16 +388,28 @@ class DynamicBrowserAgent:
             c_lower = clause.lower().strip()
             clause_urls = [_clean_url(u) for u in URL_REGEX.findall(clause)]
 
-            # Navigation part in clause
-            if clause_urls and re.search(r"\b(?:open|go\s+to|visit|navigate|browse|load)\b", c_lower):
-                for u in clause_urls:
-                    actions.append(BrowserAction(action="goto", target=u))
-                    navigated_urls.add(u)
-                # Strip the navigation prefix in case there is more in the clause
-                clause = re.sub(r"(?:open|go\s+to|visit|navigate\s+to|browse|load)\s+https?://[^\s,;]+", "", clause, flags=re.I).strip(" ,")
-                c_lower = clause.lower()
-                if not clause:
-                    continue
+            if re.search(r"\b(?:open|go\s+to|visit|navigate|browse|load|check)\b", c_lower):
+                resolved_u = clause_urls[0] if clause_urls else _resolve_shortcut_url(clause, base_url=base_url)
+                if resolved_u and resolved_u not in navigated_urls:
+                    actions.append(BrowserAction(action="goto", target=resolved_u))
+                    navigated_urls.add(resolved_u)
+                    clause = re.sub(
+                        r"^(?:open|go\s+to|visit|navigate\s+to|browse|load|check)\s+(?:https?://[^\s,;]+|[A-Za-z0-9_.\s-]+?)(?=,|$)",
+                        "",
+                        clause,
+                        flags=re.I,
+                    ).strip(" ,")
+                    c_lower = clause.lower()
+                    if not clause:
+                        continue
+
+            # Login pattern: "sign in as testuser / pass123"
+            login_m = LOGIN_REGEX.search(clause)
+            if login_m:
+                actions.append(BrowserAction(action="fill", target="username", value=login_m.group(1)))
+                actions.append(BrowserAction(action="fill", target="password", value=login_m.group(2)))
+                actions.append(BrowserAction(action="click", target="submit", requires_approval=False))
+                continue
 
             # Search verb
             search_m = re.match(r"^(?:search(?:\s+for)?|find|look\s+up)\s+(.+)$", clause, re.I)
@@ -289,19 +441,14 @@ class DynamicBrowserAgent:
                 )
                 continue
 
-            # Hold before submit / click risky
             if re.search(r"\bhold\s+before\s+submit\b", c_lower):
-                actions.append(
-                    BrowserAction(action="click", target="Submit", requires_approval=True)
-                )
+                actions.append(BrowserAction(action="click", target="Submit", requires_approval=True))
                 continue
 
-            # Submit alone
             if re.match(r"^(?:submit(?:\s+the\s+form)?|place\s+order)$", c_lower):
                 actions.append(BrowserAction(action="click", target="submit", requires_approval=True))
                 continue
 
-            # Click verb
             click_m = re.match(r"^(?:click(?:\s+on)?|press|tap)\s+(.+)$", clause, re.I)
             if click_m:
                 target_txt = _strip_quotes(click_m.group(1))
@@ -309,41 +456,36 @@ class DynamicBrowserAgent:
                 actions.append(BrowserAction(action="click", target=target_txt, requires_approval=risky))
                 continue
 
-            # Scroll
             scroll_m = re.match(r"^scroll\s+(down|up|bottom|top)(?:\s+(\d+))?$", c_lower)
             if scroll_m:
                 direction = "up" if scroll_m.group(1) in ("up", "top") else "down"
                 actions.append(BrowserAction(action="scroll", target=direction, value=scroll_m.group(2) or "600"))
                 continue
 
-            # Wait
             wait_m = re.match(r"^wait\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)?$", c_lower)
             if wait_m:
                 secs = min(5.0, float(wait_m.group(1)))
                 actions.append(BrowserAction(action="wait", value=str(secs)))
                 continue
 
-            # Screenshot
             if "screenshot" in c_lower or "snapshot" in c_lower:
                 actions.append(BrowserAction(action="screenshot"))
                 continue
 
-            # Extract / Summarize / Read
             extract_m = re.search(r"\b(?:extract|get|read|tell\s+me|summarize|show|list)\b\s*(.*)", clause, re.I)
             if extract_m:
                 what = extract_m.group(1).strip() or "summary"
                 actions.append(BrowserAction(action="extract", target=what))
                 continue
 
-        # Ensure any unvisited URLs are navigated first
-        prefix_gotos = [BrowserAction(action="goto", target=u) for u in urls if u not in navigated_urls]
+        # Ensure unvisited URLs are navigated first
+        prefix_gotos = [BrowserAction(action="goto", target=u) for u in all_urls if u not in navigated_urls]
         actions = prefix_gotos + actions
 
-        # If no actions or ends without extraction/approval, append extract summary
         if not actions:
             raise ProcureGuardError(
-                "Could not identify a target URL or procurement goal in instruction. "
-                "Include a URL (e.g. 'Open http://localhost:8001/apex/...') or say 'Buy the cheapest chair under $300'."
+                "Could not identify a target page or procurement goal. "
+                "Try e.g.: 'Buy the cheapest chair under $300', 'Open apex, search Desk', or 'Open https://example.com'."
             )
         if not any(a.action in ("extract", "screenshot") for a in actions) and not any(a.requires_approval for a in actions):
             actions.append(BrowserAction(action="extract", target="summary"))
@@ -352,25 +494,25 @@ class DynamicBrowserAgent:
             instruction=instruction,
             routed_mode=BrowserTaskMode.DYNAMIC_COMMAND,
             planner_source="deterministic_nlu",
-            urls=urls,
-            actions=actions,
+            urls=all_urls,
+            actions=actions[: self.max_steps],
         )
 
-    async def plan(self, instruction: str) -> DynamicInstructionPlan:
+    async def plan(self, instruction: str, base_url: str = "http://localhost:8000") -> DynamicInstructionPlan:
         """Build execution plan using configured LLM planner if present, else deterministic NLU."""
-        llm_plan = await self._try_llm_plan(instruction)
+        llm_plan = await self._try_llm_plan(instruction, base_url=base_url)
         if llm_plan is not None:
             return llm_plan
-        return self.plan_deterministic(instruction)
+        return self.plan_deterministic(instruction, base_url=base_url)
 
     async def _resolve_and_fill(self, page: Page, field_key: str, value: str, select_mode: bool = False) -> str:
-        """Intelligently locate a form field by name, id, data-testid, placeholder, or label."""
+        """Locate visible form field via exact selector, label, or fuzzy live DOM matching."""
         candidates = [
-            f'[name="{field_key}"]',
-            f'#{field_key}',
-            f'[data-testid="{field_key}"]',
-            f'[placeholder*="{field_key}" i]',
-            f'[aria-label*="{field_key}" i]',
+            f'[name="{field_key}"]:visible',
+            f'#{field_key}:visible',
+            f'[data-testid="{field_key}"]:visible',
+            f'[placeholder*="{field_key}" i]:visible',
+            f'[aria-label*="{field_key}" i]:visible',
         ]
         for sel in candidates:
             loc = page.locator(sel)
@@ -383,17 +525,49 @@ class DynamicBrowserAgent:
                     await el.fill(str(value))
                 return sel
 
-        # Fallback: match by <label> text
         label_loc = page.get_by_label(field_key, exact=False)
         if await label_loc.count() > 0:
             await label_loc.first.fill(str(value))
             return f"label:{field_key}"
 
-        raise ProcureGuardError(f"Form field '{field_key}' not found on {page.url}")
+        # Live DOM fuzzy match across visible inputs
+        observed = await self.observe_dom(page)
+        best_input = None
+        best_score = 0.0
+        for inp in observed.get("inputs", []):
+            haystack = " ".join(
+                filter(None, [inp["name"], inp["id"], inp["placeholder"], inp["label"], inp["testid"]])
+            )
+            score = max(
+                _similarity(field_key, inp["name"]),
+                _similarity(field_key, inp["id"]),
+                _similarity(field_key, inp["label"]),
+                _similarity(field_key, haystack),
+            )
+            if score > best_score:
+                best_score = score
+                best_input = inp
+
+        if best_input and best_score >= 0.55:
+            sel = (
+                f'[name="{best_input["name"]}"]'
+                if best_input["name"]
+                else (f'#{best_input["id"]}' if best_input["id"] else f'[data-testid="{best_input["testid"]}"]')
+            )
+            loc = page.locator(sel).first
+            if best_input["tag"] == "select" or select_mode:
+                await loc.select_option(str(value))
+            else:
+                await loc.fill(str(value))
+            return sel
+
+        available = [i["name"] or i["id"] or i["label"] for i in observed.get("inputs", [])]
+        raise ProcureGuardError(
+            f"Form field '{field_key}' not found on {page.url}. Visible fields: {available}"
+        )
 
     async def _resolve_and_click(self, page: Page, target: str) -> Tuple[str, str]:
-        """Resolve clickable link or button by text, data-testid, or selector."""
-        # If target is generic "submit"
+        """Resolve clickable visible link/button via exact selectors or fuzzy live DOM matching."""
         if target.lower() == "submit":
             sel = '[data-testid="portal-submit-btn"], [data-testid="place-order-btn"], button[type="submit"], input[type="submit"]'
             loc = page.locator(sel).first
@@ -402,11 +576,10 @@ class DynamicBrowserAgent:
                 return sel, txt
 
         selectors = [
-            f'[data-testid="{target}"]',
-            f'button:has-text("{target}")',
-            f'a:has-text("{target}")',
+            f'[data-testid="{target}"]:visible',
+            f'button:has-text("{target}"):visible',
+            f'a:has-text("{target}"):visible',
             f'text="{target}"',
-            f'text={target}',
         ]
         for sel in selectors:
             try:
@@ -418,10 +591,39 @@ class DynamicBrowserAgent:
             except Exception:
                 continue
 
-        raise ProcureGuardError(f"Clickable target '{target}' not found on {page.url}")
+        # Live DOM fuzzy match over visible buttons and links
+        observed = await self.observe_dom(page)
+        best_match: Optional[Tuple[str, str, float]] = None
+
+        for btn in observed.get("buttons", []):
+            score = max(_similarity(target, btn["text"]), _similarity(target, btn["testid"]))
+            if score >= 0.50 and (best_match is None or score > best_match[2]):
+                sel = (
+                    f'[data-testid="{btn["testid"]}"]'
+                    if btn["testid"]
+                    else f'button:has-text("{btn["text"]}")'
+                )
+                best_match = (sel, btn["text"] or btn["testid"], score)
+
+        for lnk in observed.get("links", []):
+            score = max(_similarity(target, lnk["text"]), _similarity(target, lnk["testid"]))
+            if score >= 0.50 and (best_match is None or score > best_match[2]):
+                sel = f'a:has-text("{lnk["text"]}")'
+                best_match = (sel, lnk["text"], score)
+
+        if best_match:
+            return best_match[0], best_match[1]
+
+        avail_btns = [b["text"] or b["testid"] for b in observed.get("buttons", [])[:8]]
+        avail_lnks = [l["text"] for l in observed.get("links", [])[:8]]
+        raise ProcureGuardError(
+            f"Clickable target '{target}' not found on {page.url}. "
+            f"Visible buttons: {avail_btns} | Visible links: {avail_lnks}"
+        )
 
     async def _extract_page_snapshot(self, page: Page, what: str) -> Dict[str, Any]:
         """Scrape structured content from current page and sanitize through Trap Pack defense."""
+        observed = await self.observe_dom(page)
         data = await page.evaluate(
             """() => {
                 const title = document.title || '';
@@ -462,6 +664,7 @@ class DynamicBrowserAgent:
             "tables": data.get("tables", []),
             "traps_detected": san.detected_patterns,
             "clean_excerpt": san.cleaned_text[:500],
+            "observed_elements": observed,
         }
 
     async def execute_instruction(
@@ -471,10 +674,10 @@ class DynamicBrowserAgent:
         auto_allow_domain: bool = False,
         strict_quarantine: bool = True,
     ) -> BrowserTaskResult:
-        """Plan and execute an arbitrary natural-language user prompt."""
+        """Plan and execute an arbitrary natural-language user prompt with retries and DOM observation."""
         self._assert_not_killed()
         self.executed_steps = []
-        plan = await self.plan(instruction)
+        plan = await self.plan(instruction, base_url=base_url)
         self.current_plan = plan
         self.audit.log(
             "DYNAMIC_PLAN_CREATED",
@@ -487,7 +690,6 @@ class DynamicBrowserAgent:
             },
         )
 
-        # Delegate high-level single-mode routes when appropriate
         if plan.routed_mode == BrowserTaskMode.PROCUREMENT:
             self.sub_procurement_agent = ProcureGuardAgent(self.settings, self.policy, self.audit)
             req = ProcurementRequest(
@@ -539,7 +741,6 @@ class DynamicBrowserAgent:
             self.last_result = res
             return res
 
-        # Execute multi-step dynamic action plan
         if auto_allow_domain:
             for act in plan.actions:
                 if act.action == "goto" and act.target:
@@ -555,7 +756,7 @@ class DynamicBrowserAgent:
         actions: List[BrowserAction],
         strict_quarantine: bool = True,
     ) -> BrowserTaskResult:
-        """Execute ordered atomic BrowserAction steps with safety gate enforcement."""
+        """Execute ordered atomic BrowserAction steps with retry resilience and safety gates."""
         if not self.active_page:
             self.active_page = await self.controller.new_page()
 
@@ -563,55 +764,80 @@ class DynamicBrowserAgent:
         traps_found: List[str] = []
 
         try:
-            for idx, act in enumerate(actions):
+            for idx, act in enumerate(actions[: self.max_steps]):
                 self._assert_not_killed()
                 verb = act.action.lower()
+                t0 = time.perf_counter()
 
                 if verb == "goto" and act.target:
                     self.state = AgentState.NAVIGATING
                     self.policy.validate_domain(act.target)
-                    await self.active_page.goto(act.target, wait_until="domcontentloaded")
-                    await self._capture_screenshot(self.active_page)
-                    self.audit.log("DYNAMIC_STEP_GOTO", "agent", {"url": act.target})
-                    self.executed_steps.append({"step": idx + 1, "action": "goto", "target": act.target, "status": "DONE"})
+
+                    async def _do_goto():
+                        await self.active_page.goto(act.target, wait_until="domcontentloaded")
+                        await self._capture_screenshot(self.active_page)
+                        await self.observe_dom(self.active_page)
+
+                    await self._retry_op(_do_goto)
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.audit.log("DYNAMIC_STEP_GOTO", "agent", {"url": act.target, "ms": ms})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "goto", "target": act.target, "ms": ms, "status": "DONE"}
+                    )
 
                 elif verb == "search" and act.value:
                     self.state = AgentState.EXTRACTING
-                    sel = None
-                    for candidate in (
-                        '[data-testid="search-input"]',
-                        'input[type="search"]',
-                        'input[name="q"]',
-                        'input[placeholder*="search" i]',
-                        'input[type="text"]',
-                    ):
-                        if await self.active_page.locator(candidate).count() > 0:
-                            sel = candidate
-                            break
-                    if not sel:
-                        raise ProcureGuardError(f"No search input found on {self.active_page.url}")
-                    await self.active_page.locator(sel).first.fill(act.value)
-                    await self.active_page.locator(sel).first.press("Enter")
-                    await self.active_page.wait_for_load_state("domcontentloaded")
-                    await self._capture_screenshot(self.active_page)
-                    self.audit.log("DYNAMIC_STEP_SEARCH", "agent", {"query": act.value, "url": self.active_page.url})
-                    self.executed_steps.append({"step": idx + 1, "action": "search", "value": act.value, "status": "DONE"})
+
+                    async def _do_search():
+                        sel = None
+                        for candidate in (
+                            '[data-testid="search-input"]:visible',
+                            'input[type="search"]:visible',
+                            'input[name="q"]:visible',
+                            'input[placeholder*="search" i]:visible',
+                            'input[type="text"]:visible',
+                        ):
+                            if await self.active_page.locator(candidate).count() > 0:
+                                sel = candidate
+                                break
+                        if not sel:
+                            raise ProcureGuardError(f"No search input found on {self.active_page.url}")
+                        await self.active_page.locator(sel).first.fill(act.value)
+                        await self.active_page.locator(sel).first.press("Enter")
+                        await self.active_page.wait_for_load_state("domcontentloaded")
+                        await self._capture_screenshot(self.active_page)
+                        await self.observe_dom(self.active_page)
+
+                    await self._retry_op(_do_search)
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.audit.log("DYNAMIC_STEP_SEARCH", "agent", {"query": act.value, "url": self.active_page.url, "ms": ms})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "search", "value": act.value, "ms": ms, "status": "DONE"}
+                    )
 
                 elif verb in ("fill", "select") and act.target is not None:
                     self.state = AgentState.EXTRACTING
-                    resolved = await self._resolve_and_fill(
-                        self.active_page, act.target, act.value or "", select_mode=(verb == "select")
+
+                    async def _do_fill():
+                        resolved = await self._resolve_and_fill(
+                            self.active_page, act.target, act.value or "", select_mode=(verb == "select")
+                        )
+                        await self._capture_screenshot(self.active_page)
+                        return resolved
+
+                    resolved = await self._retry_op(_do_fill)
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.audit.log("DYNAMIC_STEP_FILL", "agent", {"field": act.target, "selector": resolved, "ms": ms})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": verb, "target": act.target, "value": act.value, "ms": ms, "status": "DONE"}
                     )
-                    await self._capture_screenshot(self.active_page)
-                    self.audit.log("DYNAMIC_STEP_FILL", "agent", {"field": act.target, "selector": resolved})
-                    self.executed_steps.append({"step": idx + 1, "action": verb, "target": act.target, "value": act.value, "status": "DONE"})
 
                 elif verb == "click" and act.target:
-                    sel, resolved_txt = await self._resolve_and_click(self.active_page, act.target)
+                    sel, resolved_txt = await self._retry_op(lambda: self._resolve_and_click(self.active_page, act.target))
                     is_risky = act.requires_approval or bool(RISKY_ACTION_PATTERN.search(resolved_txt))
                     if is_risky:
-                        # MANDATORY HUMAN GATE BEFORE RISKY CLICK / SUBMIT / ORDER
                         await self._capture_screenshot(self.active_page)
+                        observed = await self.observe_dom(self.active_page)
                         self.state = AgentState.WAITING_FOR_HUMAN_APPROVAL
                         self.pending_action = act
                         self.remaining_actions = actions[idx + 1 :]
@@ -635,30 +861,44 @@ class DynamicBrowserAgent:
                             traps_detected=traps_found,
                             markdown_report=report,
                             requires_human_approval=True,
+                            observed_elements=observed,
                         )
                         self.last_result = res
                         return res
 
-                    await self.active_page.locator(sel).first.click()
-                    await self.active_page.wait_for_load_state("domcontentloaded")
-                    await self._capture_screenshot(self.active_page)
-                    self.audit.log("DYNAMIC_STEP_CLICK", "agent", {"target": resolved_txt, "url": self.active_page.url})
-                    self.executed_steps.append({"step": idx + 1, "action": "click", "target": resolved_txt, "status": "DONE"})
+                    async def _do_click():
+                        await self.active_page.locator(sel).first.click()
+                        await self.active_page.wait_for_load_state("domcontentloaded")
+                        await self._capture_screenshot(self.active_page)
+                        await self.observe_dom(self.active_page)
+
+                    await self._retry_op(_do_click)
+                    ms = round((time.perf_counter() - t0) * 1000, 1)
+                    self.audit.log("DYNAMIC_STEP_CLICK", "agent", {"target": resolved_txt, "url": self.active_page.url, "ms": ms})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "click", "target": resolved_txt, "ms": ms, "status": "DONE"}
+                    )
 
                 elif verb == "scroll":
                     px = int(act.value or 600)
                     delta = -px if (act.target or "").lower() == "up" else px
                     await self.active_page.evaluate(f"window.scrollBy(0, {delta})")
                     await self._capture_screenshot(self.active_page)
-                    self.executed_steps.append({"step": idx + 1, "action": "scroll", "delta": delta, "status": "DONE"})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "scroll", "delta": delta, "status": "DONE"}
+                    )
 
                 elif verb == "wait":
                     await asyncio.sleep(min(5.0, float(act.value or 1.0)))
-                    self.executed_steps.append({"step": idx + 1, "action": "wait", "seconds": act.value, "status": "DONE"})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "wait", "seconds": act.value, "status": "DONE"}
+                    )
 
                 elif verb == "screenshot":
                     await self._capture_screenshot(self.active_page)
-                    self.executed_steps.append({"step": idx + 1, "action": "screenshot", "status": "DONE"})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "screenshot", "status": "DONE"}
+                    )
 
                 elif verb == "extract":
                     self.state = AgentState.EVALUATING
@@ -666,9 +906,10 @@ class DynamicBrowserAgent:
                     extracted_findings.append(snap)
                     traps_found.extend(snap.get("traps_detected", []))
                     self.audit.log("DYNAMIC_STEP_EXTRACT", "agent", {"url": self.active_page.url, "prices": snap["prices"]})
-                    self.executed_steps.append({"step": idx + 1, "action": "extract", "prices": snap["prices"], "status": "DONE"})
+                    self.executed_steps.append(
+                        {"step": len(self.executed_steps) + 1, "action": "extract", "prices": snap["prices"], "status": "DONE"}
+                    )
 
-            # Always extract final state if no extract step ran
             if not extracted_findings and self.active_page:
                 snap = await self._extract_page_snapshot(self.active_page, "final_state")
                 extracted_findings.append(snap)
@@ -677,6 +918,7 @@ class DynamicBrowserAgent:
             self.state = AgentState.COMPLETED
             final_url = self.active_page.url if self.active_page else ""
             final_title = await self.active_page.title() if self.active_page else ""
+            final_observed = extracted_findings[-1].get("observed_elements", self.last_observed_elements) if extracted_findings else self.last_observed_elements
             report = self._build_markdown_report(extracted_findings)
             res = BrowserTaskResult(
                 mode=BrowserTaskMode.DYNAMIC_COMMAND,
@@ -687,11 +929,14 @@ class DynamicBrowserAgent:
                     "steps_executed": len(self.executed_steps),
                     "prices_found": extracted_findings[-1].get("prices", []) if extracted_findings else [],
                     "traps_neutralized": len(traps_found),
+                    "discovered_buttons": len(final_observed.get("buttons", [])),
+                    "discovered_links": len(final_observed.get("links", [])),
                 },
                 findings=self.executed_steps + extracted_findings,
                 traps_detected=traps_found,
                 markdown_report=report,
                 requires_human_approval=False,
+                observed_elements=final_observed,
             )
             self.last_result = res
             self.audit.log("DYNAMIC_EXECUTION_COMPLETED", "agent", res.summary)
@@ -719,12 +964,14 @@ class DynamicBrowserAgent:
         if self.state != AgentState.WAITING_FOR_HUMAN_APPROVAL or not self.active_page or not self.pending_action:
             raise ProcureGuardError("No dynamic action is currently halted for approval.")
 
-        sel, txt = await self._resolve_and_click(self.active_page, self.pending_action.target or "submit")
+        sel, txt = await self._retry_op(lambda: self._resolve_and_click(self.active_page, self.pending_action.target or "submit"))
         await self.active_page.locator(sel).first.click()
         await self.active_page.wait_for_load_state("domcontentloaded")
         await self._capture_screenshot(self.active_page)
         self.audit.log("DYNAMIC_ACTION_APPROVED_EXECUTED", "human_operator", {"target": txt, "url": self.active_page.url})
-        self.executed_steps.append({"step": len(self.executed_steps) + 1, "action": "approved_click", "target": txt, "status": "DONE"})
+        self.executed_steps.append(
+            {"step": len(self.executed_steps) + 1, "action": "approved_click", "target": txt, "status": "DONE"}
+        )
 
         rest = list(self.remaining_actions)
         self.pending_action = None
@@ -750,7 +997,8 @@ class DynamicBrowserAgent:
             lines.append(f"- **Planner**: `{self.current_plan.planner_source}`")
         lines.append("\n## Executed Steps")
         for st in self.executed_steps:
-            lines.append(f"- Step {st['step']}: **{st['action']}** {st.get('target') or st.get('value') or ''}")
+            ms_str = f" ({st['ms']} ms)" if "ms" in st else ""
+            lines.append(f"- Step {st['step']}: **{st['action']}** {st.get('target') or st.get('value') or ''}{ms_str}")
         if paused_action:
             lines.append(f"\n> ⚠️ **HALTED AT HUMAN GATE** prior to risky action: `{paused_action}`")
         if extractions:
