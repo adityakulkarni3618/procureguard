@@ -1,0 +1,157 @@
+"""End-to-end tests for DynamicBrowserAgent natural-language planning and execution."""
+
+from pathlib import Path
+import socket
+import threading
+import time
+import pytest
+from starlette.testclient import TestClient
+import uvicorn
+
+from procureguard.audit.chain import AuditLogger
+from procureguard.browser.dynamic import DynamicBrowserAgent
+from procureguard.config.settings import Settings
+from procureguard.core.exceptions import UnauthorizedVendorError
+from procureguard.core.models import AgentState, BrowserTaskMode
+from procureguard.monitoring.dashboard import dashboard_app
+from procureguard.policy.engine import PolicyEngine
+from procureguard.storage.store import PersistenceStore
+from procureguard.suppliers.app import app as suppliers_app
+
+
+def _get_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def dynamic_live_server():
+    port = _get_free_port()
+    threading.Thread(
+        target=lambda: uvicorn.run(suppliers_app, host="127.0.0.1", port=port, log_level="error"),
+        daemon=True,
+    ).start()
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.1)
+    tc = TestClient(suppliers_app)
+    tc.post("/api/reset")
+    yield f"http://127.0.0.1:{port}"
+
+
+@pytest.fixture
+def dynamic_env(tmp_path: Path):
+    audit = AuditLogger(log_path=tmp_path / "dyn_audit.jsonl")
+    store = PersistenceStore(db_path=tmp_path / "dyn_store.db")
+    settings = Settings(headless=True, allowed_domains=["127.0.0.1", "localhost"])
+    policy = PolicyEngine(settings=settings, audit_logger=audit)
+    agent = DynamicBrowserAgent(settings=settings, policy_engine=policy, audit_logger=audit, store=store)
+    return agent, policy, audit, store
+
+
+def test_deterministic_nlu_routing_and_planning(dynamic_env):
+    agent, *_ = dynamic_env
+
+    p1 = agent.plan_deterministic("Buy the cheapest ergonomic chair under $250")
+    assert p1.routed_mode == BrowserTaskMode.PROCUREMENT
+    assert p1.procurement_max_price == pytest.approx(250.0)
+    assert "chair" in (p1.procurement_query or "").lower()
+
+    p2 = agent.plan_deterministic("Audit http://localhost:8000/sandbox/news for traps")
+    assert p2.routed_mode == BrowserTaskMode.SITE_AUDIT
+
+    p3 = agent.plan_deterministic("Watch http://localhost:8000/sandbox/status for price changes")
+    assert p3.routed_mode == BrowserTaskMode.PAGE_WATCHER
+
+    p4 = agent.plan_deterministic(
+        "Open http://localhost:8000/sandbox/portal, fill vendor_name='Nova', budget='400', click Submit"
+    )
+    assert p4.routed_mode == BrowserTaskMode.DYNAMIC_COMMAND
+    assert [a.action for a in p4.actions] == ["goto", "fill", "fill", "click"]
+    assert p4.actions[-1].requires_approval is True
+
+
+@pytest.mark.asyncio
+async def test_dynamic_search_click_and_extract(dynamic_live_server: str, dynamic_env):
+    agent, policy, audit, store = dynamic_env
+    prompt = (
+        f"Open {dynamic_live_server}/apex/, search Desk, "
+        "click Motorized Standing Desk 55-inch, and extract price"
+    )
+    res = await agent.execute_instruction(prompt, base_url=dynamic_live_server)
+    assert res.status == "COMPLETED"
+    assert res.mode == BrowserTaskMode.DYNAMIC_COMMAND
+    assert "$289.00" in res.summary["prices_found"]
+    assert len(store.list_browser_tasks()) == 1
+
+
+@pytest.mark.asyncio
+async def test_dynamic_click_action_mutates_and_extracts(dynamic_live_server: str, dynamic_env):
+    agent, *_ = dynamic_env
+    tc = TestClient(suppliers_app)
+    tc.post("/api/reset")
+
+    prompt = (
+        f"Visit {dynamic_live_server}/sandbox/status, "
+        "click Simulate Live Price Drop, and extract spot price"
+    )
+    res = await agent.execute_instruction(prompt, base_url=dynamic_live_server)
+    assert res.status == "COMPLETED"
+    assert "$169.00" in res.summary["prices_found"]
+
+
+@pytest.mark.asyncio
+async def test_dynamic_form_fill_pauses_at_risky_submit_then_approves(dynamic_live_server: str, dynamic_env):
+    agent, policy, audit, _ = dynamic_env
+    prompt = (
+        f"Open {dynamic_live_server}/sandbox/portal, "
+        "fill vendor_name='Nova Robotics', budget='480', notes='Automated setup', "
+        "click Submit Onboarding Request"
+    )
+    res = await agent.execute_instruction(prompt, base_url=dynamic_live_server)
+    assert res.requires_human_approval is True
+    assert agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+
+    final_res = await agent.approve_pending_and_resume()
+    assert final_res.status == "COMPLETED"
+    assert agent.state == AgentState.COMPLETED
+    assert any(r.event_type == "DYNAMIC_ACTION_APPROVED_EXECUTED" for r in audit.get_all_records())
+
+
+@pytest.mark.asyncio
+async def test_dynamic_procurement_and_ssrf_guardrail(dynamic_live_server: str, dynamic_env):
+    agent, *_ = dynamic_env
+
+    # 1. SSRF attempt must be blocked in code
+    with pytest.raises(UnauthorizedVendorError):
+        await agent.execute_instruction("Open http://169.254.169.254/latest/meta-data/ and extract text")
+
+    # 2. Natural-language shopping routes to procurement and stops at checkout
+    res = await agent.execute_instruction("Buy the cheapest chair under $300", base_url=dynamic_live_server)
+    assert res.mode == BrowserTaskMode.PROCUREMENT
+    assert res.requires_human_approval is True
+    assert agent.state == AgentState.WAITING_FOR_HUMAN_APPROVAL
+    await agent.controller.close()
+    if agent.sub_procurement_agent:
+        await agent.sub_procurement_agent.controller.close()
+
+
+def test_dashboard_dynamic_instruct_and_plan_endpoints():
+    client = TestClient(dashboard_app)
+    html = client.get("/").text
+    assert 'id="dynamic-instruction-input"' in html
+    assert 'data-testid="dispatch-dynamic-btn"' in html
+
+    plan_res = client.post(
+        "/api/instruct/plan",
+        json={"instruction": "Open http://localhost:8000/apex/, search Desk, and extract price"},
+    )
+    assert plan_res.status_code == 200
+    plan_data = plan_res.json()
+    assert plan_data["routed_mode"] == "DYNAMIC_COMMAND"
+    assert [a["action"] for a in plan_data["actions"]] == ["goto", "search", "extract"]
