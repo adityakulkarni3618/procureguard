@@ -424,21 +424,34 @@ def index():
         <!-- Mode 0: Dynamic Natural-Language Prompt ("Tell Agent Anything") -->
         <div id="pane-DYNAMIC" class="mode-pane active">
           <p style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.55rem;">
-            Tell the browser agent what to do in plain English (navigate, search, click, fill forms, audit, watch prices, or compare stores &amp; buy). Irreversible actions always pause for your sign-off.
+            Tell the browser agent what to do in plain English (use shortcuts like <code>apex</code>, <code>bolt</code>, <code>prime</code>, <code>portal</code>, <code>news</code>, <code>status</code>, or any full URL). Irreversible actions always pause for your sign-off.
           </p>
           <div style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-bottom:0.6rem;">
             <button class="chip" onclick="setDynamicPrompt('Buy the cheapest chair under $300')">🛒 Buy cheapest chair &lt;$300</button>
-            <button class="chip" onclick="setDynamicPrompt('Open http://localhost:{suppliers_port}/apex/, search Desk, click Motorized Standing Desk 55-inch, and extract price')">🔎 Search &amp; Click Product</button>
-            <button class="chip" onclick="setDynamicPrompt('Open http://localhost:{suppliers_port}/sandbox/portal, fill vendor_name=Nova AI, budget=480, notes=Automated setup, click Submit Onboarding Request')">📝 Fill Form &amp; Hold Gate</button>
-            <button class="chip" onclick="setDynamicPrompt('Visit http://localhost:{suppliers_port}/sandbox/status, click Simulate Live Price Drop, and extract prices')">⚡ Click &amp; Extract Price</button>
-            <button class="chip" onclick="setDynamicPrompt('Audit http://localhost:{suppliers_port}/sandbox/news for security traps')">🛡️ Security Audit</button>
+            <button class="chip" onclick="setDynamicPrompt('Open apex, search Desk, click Motorized Desk, and extract price')">🔎 Find Desk on Apex</button>
+            <button class="chip" onclick="setDynamicPrompt('Open portal, fill vendor_name=Nova AI, budget=480, notes=Automated setup, click Submit Onboarding Request')">📝 Fill Portal Form</button>
+            <button class="chip" onclick="setDynamicPrompt('Visit status board, click Simulate Live Price Drop, and extract prices')">⚡ Price Drop &amp; Read</button>
+            <button class="chip" onclick="setDynamicPrompt('Audit market feed for security traps')">🛡️ Audit Traps</button>
+            <button class="chip" onclick="setDynamicPrompt('Open apex/login, sign in as testuser / pass123, extract summary')">🔐 Login Flow</button>
           </div>
-          <textarea id="dynamic-instruction-input" rows="2" class="input-field" placeholder="e.g. Open http://localhost:{suppliers_port}/apex/, search Chair, extract prices..." style="margin-bottom:0.55rem;">Open http://localhost:{suppliers_port}/apex/, search Desk, click Motorized Standing Desk 55-inch, and extract price</textarea>
-          <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
+          <textarea id="dynamic-instruction-input" rows="2" class="input-field" placeholder="e.g. Open apex, search Chair, click Ergonomic Pro Mesh Chair, extract price..." style="margin-bottom:0.55rem;">Open apex, search Desk, click Motorized Desk, and extract price</textarea>
+          <div style="display:flex; gap:0.65rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
             <button onclick="dispatchDynamic()" class="btn" data-testid="dispatch-dynamic-btn">🗣️ Execute Prompt</button>
-            <button onclick="previewDynamicPlan()" class="btn btn-secondary btn-sm">🧭 Preview Action Plan</button>
-            <label style="font-size:0.78rem; display:flex; align-items:center; gap:0.35rem; cursor:pointer;">
+            <button onclick="previewDynamicPlan()" class="btn btn-secondary btn-sm">🧭 Preview Plan</button>
+            <label style="font-size:0.76rem; display:flex; align-items:center; gap:0.35rem; cursor:pointer;">
               <input type="checkbox" id="dynamic-auto-allow" checked> Auto-Allow Domain
+            </label>
+            <label style="font-size:0.76rem; display:flex; align-items:center; gap:0.35rem; cursor:pointer;" title="Launch visible Chromium window on desktop">
+              <input type="checkbox" id="dynamic-headed-chk"> 👁️ Show Browser Window
+            </label>
+            <label style="font-size:0.76rem; display:flex; align-items:center; gap:0.3rem;">
+              Retries:
+              <select id="dynamic-retries-sel" class="input-field" style="width:auto; padding:0.2rem 0.4rem; font-size:0.74rem;">
+                <option value="2" selected>2</option>
+                <option value="3">3</option>
+                <option value="1">1</option>
+                <option value="0">0</option>
+              </select>
             </label>
           </div>
         </div>
@@ -550,9 +563,20 @@ def index():
       <div class="card">
         <h2>
           <span>📄 <span id="t-universal-report-title">Universal Browser Output & Artifact Viewer</span></span>
-          <button onclick="downloadReport()" class="btn btn-secondary btn-sm">⬇ Download Report</button>
+          <div style="display:flex; gap:0.35rem; flex-wrap:wrap;">
+            <button class="chip" onclick="switchOutTab('report')">📄 Report</button>
+            <button class="chip" onclick="switchOutTab('timeline')">🪜 Step Timeline</button>
+            <button class="chip" onclick="switchOutTab('controls')">🧭 Discovered Controls</button>
+            <button onclick="downloadReport()" class="btn btn-secondary btn-sm">⬇ Download .md</button>
+          </div>
         </h2>
-        <pre id="universal-report-box" class="report-box">Select any browser mode above (Research, Form Auto-Fill, Security Audit, Page Watcher) and click Run to view structured intelligence and artifacts.</pre>
+        <pre id="universal-report-box" class="report-box">Type any prompt above (or pick a quick chip) and click Execute Prompt to run the Dynamic Browser Agent.</pre>
+        <div id="step-timeline-box" style="display:none; max-height:240px; overflow-y:auto; font-size:0.8rem;">
+          <div style="color:var(--text-muted); font-style:italic;">No step timeline recorded yet.</div>
+        </div>
+        <div id="discovered-controls-box" style="display:none; max-height:240px; overflow-y:auto; font-size:0.78rem;">
+          <div style="color:var(--text-muted); font-style:italic;">Run any page instruction to inspect visible buttons, links, and form inputs.</div>
+        </div>
       </div>
 
       <!-- Multi-Store Candidate Comparison Matrix -->
@@ -927,6 +951,7 @@ def index():
       if (data.event_type === "UNIVERSAL_TASK_RESULT") {{
         lastReportText = data.payload.markdown_report || JSON.stringify(data.payload, null, 2);
         document.getElementById("universal-report-box").innerText = lastReportText + "\\n\\n" + JSON.stringify(data.payload.summary || {{}}, null, 2);
+        renderTimelineAndControls(data.payload);
         if (!data.payload.requires_human_approval) setBadge("COMPLETED");
       }}
       if (data.event_type === "KILL_SWITCH_TRIGGERED") setBadge("KILLED");
@@ -937,9 +962,64 @@ def index():
       fetchRuns();
     }});
 
+    function switchOutTab(tab) {{
+      document.getElementById("universal-report-box").style.display = tab === "report" ? "block" : "none";
+      document.getElementById("step-timeline-box").style.display = tab === "timeline" ? "block" : "none";
+      document.getElementById("discovered-controls-box").style.display = tab === "controls" ? "block" : "none";
+    }}
+
+    function appendPromptAction(snippet) {{
+      const el = document.getElementById("dynamic-instruction-input");
+      el.value = el.value.trim() ? `${{el.value.trim()}}, then ${{snippet}}` : snippet;
+    }}
+
+    function renderTimelineAndControls(payload) {{
+      const tl = document.getElementById("step-timeline-box");
+      const findings = payload.findings || [];
+      const steps = findings.filter(f => f.step !== undefined);
+      if (steps.length > 0) {{
+        tl.innerHTML = steps.map(s => `
+          <div style="display:flex; justify-content:space-between; padding:0.4rem 0.6rem; background:var(--input-bg); border-radius:4px; margin-bottom:0.35rem; border-left:3px solid var(--success);">
+            <span><strong>#${{s.step}} ${{s.action.toUpperCase()}}</strong> ${{s.target || s.value || ""}}</span>
+            <span style="color:var(--text-muted);">${{s.ms ? s.ms + " ms" : s.status}}</span>
+          </div>
+        `).join("");
+      }}
+
+      const ctrlBox = document.getElementById("discovered-controls-box");
+      const obs = payload.observed_elements || {{}};
+      const btns = obs.buttons || [];
+      const lnks = obs.links || [];
+      const inps = obs.inputs || [];
+      if (btns.length || lnks.length || inps.length) {{
+        let html = `<div style="margin-bottom:0.4rem; color:var(--text-muted);">Click any discovered element to chain it into your next prompt:</div>`;
+        if (btns.length) {{
+          html += `<div><strong>Buttons:</strong> ` + btns.map(b => {{
+            const txt = (b.text || b.testid).replace(/['"&<>]/g, "");
+            return `<button class="chip" data-act="click '${{txt}}'" onclick="appendPromptAction(this.dataset.act)">🔘 ${{txt}}</button>`;
+          }}).join(" ") + `</div>`;
+        }}
+        if (inps.length) {{
+          html += `<div style="margin-top:0.4rem;"><strong>Inputs:</strong> ` + inps.map(i => {{
+            const nm = (i.name || i.id || i.label).replace(/['"&<>]/g, "");
+            return `<button class="chip" data-act="fill ${{nm}}='value'" onclick="appendPromptAction(this.dataset.act)">⌨️ ${{nm}}</button>`;
+          }}).join(" ") + `</div>`;
+        }}
+        if (lnks.length) {{
+          html += `<div style="margin-top:0.4rem;"><strong>Links:</strong> ` + lnks.slice(0, 12).map(l => {{
+            const txt = l.text.replace(/['"&<>]/g, "");
+            return `<button class="chip" data-act="click '${{txt}}'" onclick="appendPromptAction(this.dataset.act)">🔗 ${{txt}}</button>`;
+          }}).join(" ") + `</div>`;
+        }}
+        ctrlBox.innerHTML = html;
+      }}
+    }}
+
     async function dispatchDynamic() {{
       const instruction = document.getElementById("dynamic-instruction-input").value.trim();
       const autoAllow = document.getElementById("dynamic-auto-allow").checked;
+      const headed = document.getElementById("dynamic-headed-chk").checked;
+      const retries = parseInt(document.getElementById("dynamic-retries-sel").value || "2", 10);
       if (!instruction) return;
       document.getElementById("telemetry-target").innerText = instruction.slice(0, 60);
       setBadge("NAVIGATING");
@@ -948,7 +1028,13 @@ def index():
       const res = await fetch("/api/instruct", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ instruction, auto_allow_domain: autoAllow, strict_quarantine: true }})
+        body: JSON.stringify({{
+          instruction,
+          auto_allow_domain: autoAllow,
+          strict_quarantine: true,
+          headless: !headed,
+          max_retries: retries
+        }})
       }});
       const data = await res.json();
       if (!res.ok) {{
@@ -1252,9 +1338,12 @@ def get_screenshot():
 @dashboard_app.post("/api/instruct/plan")
 async def preview_dynamic_instruction_plan(payload: DynamicInstructionRequest):
     """Preview the structured BrowserAction plan for a natural-language prompt without executing."""
-    temp_agent = DynamicBrowserAgent(ctx.settings, ctx.policy, ctx.audit, store=ctx.store)
+    target_suppliers_url = f"http://localhost:{ctx.settings.mock_suppliers_port}"
+    temp_agent = DynamicBrowserAgent(
+        ctx.settings, ctx.policy, ctx.audit, store=ctx.store, max_steps=payload.max_steps, max_retries=payload.max_retries
+    )
     try:
-        plan = await temp_agent.plan(payload.instruction)
+        plan = await temp_agent.plan(payload.instruction, base_url=target_suppliers_url)
         return plan.model_dump()
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1269,13 +1358,22 @@ async def execute_dynamic_instruction(payload: DynamicInstructionRequest):
     ctx.pending_token_record = None
     ctx.hook_audit_sse()
 
-    run_policy = PolicyEngine(ctx.settings, ctx.audit)
+    run_settings = ctx.settings.model_copy(update={"headless": payload.headless})
+    run_policy = PolicyEngine(run_settings, ctx.audit)
     run_policy.quarantined_items = list(ctx.policy.quarantined_items)
     ctx.policy = run_policy
 
-    ctx.dynamic_agent = DynamicBrowserAgent(ctx.settings, ctx.policy, ctx.audit, store=ctx.store)
+    target_suppliers_url = f"http://localhost:{ctx.settings.mock_suppliers_port}"
+    ctx.dynamic_agent = DynamicBrowserAgent(
+        run_settings,
+        ctx.policy,
+        ctx.audit,
+        store=ctx.store,
+        max_steps=payload.max_steps,
+        max_retries=payload.max_retries,
+    )
     try:
-        plan = await ctx.dynamic_agent.plan(payload.instruction)
+        plan = await ctx.dynamic_agent.plan(payload.instruction, base_url=target_suppliers_url)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1289,8 +1387,6 @@ async def execute_dynamic_instruction(payload: DynamicInstructionRequest):
             ctx.settings = ctx.policy.settings
         except UnauthorizedVendorError as e:
             raise HTTPException(status_code=403, detail=str(e))
-
-    target_suppliers_url = f"http://localhost:{ctx.settings.mock_suppliers_port}"
 
     async def _worker():
         try:
