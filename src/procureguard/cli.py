@@ -10,6 +10,7 @@ from typing import Optional
 import uvicorn
 from procureguard.audit.chain import verify_audit_log_file
 from procureguard.browser.agent import ProcureGuardAgent
+from procureguard.browser.dynamic import DynamicBrowserAgent
 from procureguard.browser.universal import UniversalBrowserAgent
 from procureguard.config.settings import load_config
 from procureguard.core.models import BrowserTaskMode, BrowserTaskRequest, ProcurementRequest
@@ -206,6 +207,40 @@ def browse_universal(args):
     asyncio.run(_run())
 
 
+def tell_agent(args):
+    """Plan and execute an arbitrary natural-language browser instruction."""
+    settings = load_config(overrides={"headless": not args.headed})
+    from procureguard.audit.chain import AuditLogger
+
+    audit = AuditLogger(settings.audit_log_path)
+    policy = PolicyEngine(settings, audit)
+    for dom in args.allow_domain or []:
+        policy.allow_domain(dom)
+
+    store = PersistenceStore(Path(settings.audit_log_path).parent / "procureguard.db")
+    agent = DynamicBrowserAgent(settings, policy, audit, store=store)
+
+    print(f"\n🗣️ Planning natural-language instruction: '{args.instruction}'...")
+
+    async def _run():
+        try:
+            res = await agent.execute_instruction(
+                instruction=args.instruction,
+                base_url=args.suppliers_url,
+                auto_allow_domain=args.auto_allow,
+            )
+            print(f"\n✅ Status: {res.status} (Mode: {res.mode.value})")
+            if res.markdown_report:
+                print("\n" + res.markdown_report)
+            if res.requires_human_approval:
+                print("\n⚠️ HALTED AT HUMAN GATE: Explicit authorization required before final submit/checkout.")
+        finally:
+            await agent.controller.close()
+            await asyncio.sleep(0.05)
+
+    asyncio.run(_run())
+
+
 def main():
     parser = argparse.ArgumentParser(description="ProcureGuard: Autonomous Browser Procurement Agent")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -249,6 +284,15 @@ def main():
     browse_parser.add_argument("--allow-domain", action="append", default=[], help="Authorize additional domain(s)")
     browse_parser.add_argument("--headed", action="store_true", help="Run headed browser")
     browse_parser.set_defaults(func=browse_universal)
+
+    # tell command (Dynamic AI Natural-Language Planner)
+    tell_parser = subparsers.add_parser("tell", help="Execute any natural-language browser instruction")
+    tell_parser.add_argument("instruction", help="Plain English prompt telling the browser agent what to do")
+    tell_parser.add_argument("--suppliers-url", default="http://localhost:8000", help="Mock suppliers base URL")
+    tell_parser.add_argument("--allow-domain", action="append", default=[], help="Authorize extra domain(s)")
+    tell_parser.add_argument("--auto-allow", action="store_true", help="Auto-whitelist domains in instruction")
+    tell_parser.add_argument("--headed", action="store_true", help="Run headed browser")
+    tell_parser.set_defaults(func=tell_agent)
 
     args = parser.parse_args()
     args.func(args)
