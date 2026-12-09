@@ -146,12 +146,48 @@ def test_dashboard_dynamic_instruct_and_plan_endpoints():
     html = client.get("/").text
     assert 'id="dynamic-instruction-input"' in html
     assert 'data-testid="dispatch-dynamic-btn"' in html
+    assert 'id="step-timeline-box"' in html
+    assert 'id="discovered-controls-box"' in html
+    assert 'id="dynamic-headed-chk"' in html
+    assert 'id="dynamic-retries-sel"' in html
 
     plan_res = client.post(
         "/api/instruct/plan",
-        json={"instruction": "Open http://localhost:8000/apex/, search Desk, and extract price"},
+        json={"instruction": "Open apex, search Desk, click Motorized Desk, and extract price"},
     )
     assert plan_res.status_code == 200
     plan_data = plan_res.json()
     assert plan_data["routed_mode"] == "DYNAMIC_COMMAND"
-    assert [a["action"] for a in plan_data["actions"]] == ["goto", "search", "extract"]
+    assert [a["action"] for a in plan_data["actions"]] == ["goto", "search", "click", "extract"]
+    assert plan_data["actions"][0]["target"].endswith("/apex/")
+
+
+@pytest.mark.asyncio
+async def test_dynamic_shorthand_fuzzy_click_login_and_dom_observation(dynamic_live_server: str, dynamic_env):
+    agent, *_ = dynamic_env
+
+    # 1. Shorthand "apex" + fuzzy click "Motorized Desk" -> "Motorized Standing Desk 55-inch"
+    res = await agent.execute_instruction(
+        "Open apex, search Desk, click Motorized Desk, and extract price",
+        base_url=dynamic_live_server,
+    )
+    assert res.status == "COMPLETED"
+    assert "$289.00" in res.summary["prices_found"]
+    assert len(res.observed_elements.get("buttons", [])) >= 1
+    assert len(res.observed_elements.get("links", [])) >= 1
+
+    # 2. Natural-language login flow
+    login_res = await agent.execute_instruction(
+        f"Open {dynamic_live_server}/apex/login, sign in as testuser / pass123, extract summary",
+        base_url=dynamic_live_server,
+    )
+    assert login_res.status == "COMPLETED"
+    assert "Authenticated" in (login_res.findings[-1].get("clean_excerpt") or "")
+
+    # 3. Diagnostic message when target does not exist lists visible controls
+    from procureguard.core.exceptions import ProcureGuardError
+    with pytest.raises(ProcureGuardError, match="Visible buttons:"):
+        await agent.execute_instruction(
+            f"Open {dynamic_live_server}/sandbox/portal, click NonexistentMagicButton999",
+            base_url=dynamic_live_server,
+        )
