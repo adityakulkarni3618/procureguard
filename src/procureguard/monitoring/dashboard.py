@@ -424,20 +424,25 @@ def index():
         <!-- Mode 0: Dynamic Natural-Language Prompt ("Tell Agent Anything") -->
         <div id="pane-DYNAMIC" class="mode-pane active">
           <p style="font-size:0.8rem; color:var(--text-muted); margin-bottom:0.55rem;">
-            Tell the browser agent what to do in plain English (use shortcuts like <code>apex</code>, <code>bolt</code>, <code>prime</code>, <code>portal</code>, <code>news</code>, <code>status</code>, or any full URL). Irreversible actions always pause for your sign-off.
+            Tell the browser agent what to do in plain English (book train tickets, find &amp; play current news, compare stores, fill forms, audit security, or browse live sites). Financial, booking, CAPTCHA, and submit steps always pause for human control.
           </p>
           <div style="display:flex; gap:0.4rem; flex-wrap:wrap; margin-bottom:0.6rem;">
+            <button class="chip" onclick="setDynamicPrompt('Go and book my tomorrow\\'s ticket from Pune to Solapur in CC of Vande Bharat train through IRCTC')">🚆 Book Pune→Solapur (CC)</button>
+            <button class="chip" onclick="setDynamicPrompt('Check and find or play current news')">📺 Find &amp; Play News</button>
             <button class="chip" onclick="setDynamicPrompt('Buy the cheapest chair under $300')">🛒 Buy cheapest chair &lt;$300</button>
             <button class="chip" onclick="setDynamicPrompt('Open apex, search Desk, click Motorized Desk, and extract price')">🔎 Find Desk on Apex</button>
             <button class="chip" onclick="setDynamicPrompt('Open portal, fill vendor_name=Nova AI, budget=480, notes=Automated setup, click Submit Onboarding Request')">📝 Fill Portal Form</button>
             <button class="chip" onclick="setDynamicPrompt('Visit status board, click Simulate Live Price Drop, and extract prices')">⚡ Price Drop &amp; Read</button>
             <button class="chip" onclick="setDynamicPrompt('Audit market feed for security traps')">🛡️ Audit Traps</button>
-            <button class="chip" onclick="setDynamicPrompt('Open apex/login, sign in as testuser / pass123, extract summary')">🔐 Login Flow</button>
           </div>
-          <textarea id="dynamic-instruction-input" rows="2" class="input-field" placeholder="e.g. Open apex, search Chair, click Ergonomic Pro Mesh Chair, extract price..." style="margin-bottom:0.55rem;">Open apex, search Desk, click Motorized Desk, and extract price</textarea>
+          <textarea id="dynamic-instruction-input" rows="2" class="input-field" placeholder="e.g. Book tomorrow's ticket from Pune to Solapur in CC of Vande Bharat train through IRCTC, or Play current news..." style="margin-bottom:0.55rem;">Go and book my tomorrow's ticket from Pune to Solapur in CC of Vande Bharat train through IRCTC</textarea>
           <div style="display:flex; gap:0.65rem; align-items:center; flex-wrap:wrap; margin-bottom:0.75rem;">
             <button onclick="dispatchDynamic()" class="btn" data-testid="dispatch-dynamic-btn">🗣️ Execute Prompt</button>
             <button onclick="previewDynamicPlan()" class="btn btn-secondary btn-sm">🧭 Preview Plan</button>
+            <select id="dynamic-target-sel" class="input-field" style="width:auto; padding:0.25rem 0.5rem; font-size:0.76rem;" title="Choose Local Sandbox or Live External Web">
+              <option value="sandbox" selected>🧪 Local Sandboxes (Safe &amp; Deterministic)</option>
+              <option value="live">🌐 Live Web (Real IRCTC / YouTube / News)</option>
+            </select>
             <label style="font-size:0.76rem; display:flex; align-items:center; gap:0.35rem; cursor:pointer;">
               <input type="checkbox" id="dynamic-auto-allow" checked> Auto-Allow Domain
             </label>
@@ -1020,16 +1025,18 @@ def index():
       const autoAllow = document.getElementById("dynamic-auto-allow").checked;
       const headed = document.getElementById("dynamic-headed-chk").checked;
       const retries = parseInt(document.getElementById("dynamic-retries-sel").value || "2", 10);
+      const executionTarget = document.getElementById("dynamic-target-sel").value || "sandbox";
       if (!instruction) return;
       document.getElementById("telemetry-target").innerText = instruction.slice(0, 60);
       setBadge("NAVIGATING");
-      logMessage(`Planning & executing prompt: '${{instruction}}'`, "var(--primary)");
+      logMessage(`Planning & executing [${{executionTarget}}]: '${{instruction}}'`, "var(--primary)");
 
       const res = await fetch("/api/instruct", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
         body: JSON.stringify({{
           instruction,
+          execution_target: executionTarget,
           auto_allow_domain: autoAllow,
           strict_quarantine: true,
           headless: !headed,
@@ -1048,11 +1055,12 @@ def index():
 
     async function previewDynamicPlan() {{
       const instruction = document.getElementById("dynamic-instruction-input").value.trim();
+      const executionTarget = document.getElementById("dynamic-target-sel").value || "sandbox";
       if (!instruction) return;
       const res = await fetch("/api/instruct/plan", {{
         method: "POST",
         headers: {{ "Content-Type": "application/json" }},
-        body: JSON.stringify({{ instruction }})
+        body: JSON.stringify({{ instruction, execution_target: executionTarget }})
       }});
       const data = await res.json();
       lastReportText = JSON.stringify(data, null, 2);
@@ -1343,7 +1351,11 @@ async def preview_dynamic_instruction_plan(payload: DynamicInstructionRequest):
         ctx.settings, ctx.policy, ctx.audit, store=ctx.store, max_steps=payload.max_steps, max_retries=payload.max_retries
     )
     try:
-        plan = await temp_agent.plan(payload.instruction, base_url=target_suppliers_url)
+        plan = await temp_agent.plan(
+            payload.instruction,
+            base_url=target_suppliers_url,
+            execution_target=payload.execution_target,
+        )
         return plan.model_dump()
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -1373,7 +1385,11 @@ async def execute_dynamic_instruction(payload: DynamicInstructionRequest):
         max_retries=payload.max_retries,
     )
     try:
-        plan = await ctx.dynamic_agent.plan(payload.instruction, base_url=target_suppliers_url)
+        plan = await ctx.dynamic_agent.plan(
+            payload.instruction,
+            base_url=target_suppliers_url,
+            execution_target=payload.execution_target,
+        )
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1395,6 +1411,7 @@ async def execute_dynamic_instruction(payload: DynamicInstructionRequest):
                 base_url=target_suppliers_url,
                 auto_allow_domain=payload.auto_allow_domain,
                 strict_quarantine=payload.strict_quarantine,
+                execution_target=payload.execution_target,
             )
             if result.mode == BrowserTaskMode.PROCUREMENT and ctx.dynamic_agent.sub_procurement_agent:
                 sub = ctx.dynamic_agent.sub_procurement_agent
